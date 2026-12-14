@@ -200,11 +200,32 @@ export function initDatabase(): void {
       is_pinned INTEGER NOT NULL DEFAULT 0
     );
 
+    CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('student', 'admin')),
+      remember_me INTEGER NOT NULL DEFAULT 0,
+      expires_at INTEGER NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL UNIQUE,
+      expires_at INTEGER NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE INDEX IF NOT EXISTS idx_events_date ON events(event_date);
     CREATE INDEX IF NOT EXISTS idx_events_status ON events(status);
     CREATE INDEX IF NOT EXISTS idx_reg_student ON registrations(student_id);
     CREATE INDEX IF NOT EXISTS idx_waitlist_event ON waiting_list(event_id, status);
     CREATE INDEX IF NOT EXISTS idx_notif_student ON notifications(student_id, is_read);
+    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, role);
+    CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_prt_student ON password_reset_tokens(student_id);
   `);
 
   const venueCols = db.prepare('PRAGMA table_info(venues)').all() as Array<{ name: string }>;

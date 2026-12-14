@@ -3,19 +3,24 @@ import type { Express, Request, Response } from 'express';
 import { db } from './db.ts';
 import {
   clearSessionCookie,
+  createServerSession,
   extractSession,
   getSigningSecret,
   hashPassword,
+  isOriginAllowed,
   requireAdmin,
   requireAuth,
   requireStudent,
+  revokeAllUserSessions,
+  revokeSessionFromRequest,
   safeEqualStrings,
   setSessionCookie,
-  signSessionToken,
+  validateStrongPassword,
   verifyCsrfForCookieMutations,
   verifyPassword,
   type AuthRequest,
 } from './auth.ts';
+import { isMailerConfigured, sendPasswordResetEmail } from './mailer.ts';
 
 const QR_HMAC_KEY = getSigningSecret();
 
@@ -267,8 +272,9 @@ export function registerApiRoutes(app: Express): void {
         res.status(400).json({ error: 'Enter a valid email address.' });
         return;
       }
-      if (cleanPassword.length < 6) {
-        res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      const passwordError = validateStrongPassword(cleanPassword);
+      if (passwordError) {
+        res.status(400).json({ error: passwordError });
         return;
       }
       if (cleanPassword !== cleanConfirm) {
@@ -311,23 +317,10 @@ export function registerApiRoutes(app: Express): void {
         `${cleanName} (${cleanUsn}) के लिए खाता बनाया गया है। आगामी कार्यक्रमों की खोज करें।`
       );
 
-      const token = signSessionToken({ id: newId, role: 'student', email: cleanEmail, usn: cleanUsn });
-      setSessionCookie(req, res, token);
-
       res.status(201).json({
-        token,
-        user: {
-          id: newId,
-          full_name: cleanName,
-          usn: cleanUsn,
-          department: cleanDept,
-          year: numYear,
-          section: cleanSection,
-          email: cleanEmail,
-          preferred_lang: lang,
-          is_active: true,
-          role: 'student',
-        },
+        ok: true,
+        usn: cleanUsn,
+        message: 'Registration successful! Please sign in with your Student USN and password.',
       });
     } catch (error) {
       console.error('Student signup error:', error);
@@ -337,9 +330,10 @@ export function registerApiRoutes(app: Express): void {
 
   app.post('/api/auth/student/login', (req: Request, res: Response) => {
     try {
-      const { usn, email, password, preferred_lang } = req.body as Record<string, unknown>;
+      const { usn, email, password, remember_me, preferred_lang } = req.body as Record<string, unknown>;
       const rawIdentifier = String(usn || email || '').trim();
       const rawPass = String(password || '');
+      const rememberMe = Boolean(remember_me);
 
       if (!rawIdentifier || !rawPass) {
         res.status(400).json({ error: 'Student USN and password are required.' });
@@ -367,13 +361,16 @@ export function registerApiRoutes(app: Express): void {
         db.prepare('UPDATE students SET preferred_lang = ? WHERE id = ?').run(String(preferred_lang), student.id as number);
       }
 
-      const token = signSessionToken({
-        id: Number(student.id),
-        role: 'student',
-        email: String(student.email),
-        usn: String(student.usn),
-      });
-      setSessionCookie(req, res, token);
+      const token = createServerSession(
+        {
+          id: Number(student.id),
+          role: 'student',
+          email: String(student.email),
+          usn: String(student.usn),
+        },
+        rememberMe
+      );
+      setSessionCookie(req, res, token, rememberMe);
 
       res.json({
         token,
@@ -396,25 +393,143 @@ export function registerApiRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/auth/student/forgot-password', (req: Request, res: Response) => {
+  app.post('/api/auth/student/forgot-password', async (req: Request, res: Response) => {
     try {
       const { email, usn } = req.body as Record<string, unknown>;
       const cleanEmail = String(email || '').trim().toLowerCase();
       const cleanUsn = String(usn || '').trim().toUpperCase();
-      if (!cleanEmail || !cleanUsn) {
-        res.status(400).json({ error: 'Registered USN and email address are required.' });
+      if (!cleanUsn || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        res.status(400).json({ error: 'Registered USN and valid email address are required.' });
         return;
       }
-      db.prepare('UPDATE students SET password_reset_requested = 1 WHERE UPPER(usn) = ? AND LOWER(email) = ?').run(
-        cleanUsn,
-        cleanEmail
-      );
+
+      const student = db
+        .prepare('SELECT id, full_name, usn, email, is_active FROM students WHERE UPPER(usn) = ? AND LOWER(email) = ?')
+        .get(cleanUsn, cleanEmail) as
+        | { id: number; full_name: string; usn: string; email: string; is_active: number }
+        | undefined;
+
+      let emailSent = false;
+      if (student && Number(student.is_active) === 1) {
+        const rawToken = crypto.randomBytes(24).toString('hex');
+        const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+        const expiresAt = Date.now() + 15 * 60 * 1000; // 15 minutes
+
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          db.prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE student_id = ? AND used_at IS NULL").run(
+            student.id
+          );
+          db.prepare(
+            'INSERT INTO password_reset_tokens (student_id, token_hash, expires_at) VALUES (?, ?, ?)'
+          ).run(student.id, tokenHash, expiresAt);
+          db.prepare('UPDATE students SET password_reset_requested = 1 WHERE id = ?').run(student.id);
+          db.exec('COMMIT');
+        } catch (err) {
+          db.exec('ROLLBACK');
+          throw err;
+        }
+
+        const originHeader = req.headers.origin;
+        const host = (req.headers['x-forwarded-host'] as string) || req.headers.host;
+        const proto = req.secure || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+        const fallbackBase = host ? `${proto}://${host}` : 'http://localhost:3000';
+        const resetBaseUrl = (
+          process.env.FRONTEND_URL ||
+          (originHeader && isOriginAllowed(req, originHeader) ? originHeader : '') ||
+          process.env.APP_URL ||
+          fallbackBase
+        ).replace(/\/+$/, '');
+        const resetUrl = `${resetBaseUrl}/?reset_token=${encodeURIComponent(rawToken)}`;
+
+        if (isMailerConfigured()) {
+          try {
+            const mailRes = await sendPasswordResetEmail({
+              toEmail: student.email,
+              studentName: student.full_name,
+              usn: student.usn,
+              resetToken: rawToken,
+              resetUrl,
+            });
+            emailSent = mailRes.sent;
+          } catch (mailError) {
+            console.error('Password reset email dispatch error:', mailError);
+          }
+        }
+      }
+
       res.json({
-        message: 'If matching student records exist, your password reset request has been forwarded to the AMC Campus Hub Administrator.',
+        ok: true,
+        emailSent,
+        message: emailSent
+          ? 'If a matching student account exists, a 15-minute password reset link has been sent to your registered email address.'
+          : 'If matching student records exist, your password reset request has been logged for email verification / AMC Campus Hub Administrator assistance.',
       });
     } catch (error) {
       console.error('Forgot password error:', error);
       res.status(500).json({ error: 'Failed to submit reset request.' });
+    }
+  });
+
+  app.post('/api/auth/student/reset-password', (req: Request, res: Response) => {
+    try {
+      const { token, new_password, confirm_password } = req.body as Record<string, unknown>;
+      const cleanToken = String(token || '').trim();
+      const rawNewPass = String(new_password || '');
+      const rawConfirm = String(confirm_password || '');
+
+      if (!cleanToken || cleanToken.length < 16) {
+        res.status(400).json({ error: 'A valid password reset token is required.' });
+        return;
+      }
+      const passwordError = validateStrongPassword(rawNewPass);
+      if (passwordError) {
+        res.status(400).json({ error: passwordError });
+        return;
+      }
+      if (rawNewPass !== rawConfirm) {
+        res.status(400).json({ error: 'Passwords do not match.' });
+        return;
+      }
+
+      const tokenHash = crypto.createHash('sha256').update(cleanToken).digest('hex');
+      const tokenRow = db
+        .prepare('SELECT id, student_id, expires_at, used_at FROM password_reset_tokens WHERE token_hash = ?')
+        .get(tokenHash) as
+        | { id: number; student_id: number; expires_at: number; used_at: string | null }
+        | undefined;
+
+      if (!tokenRow || tokenRow.used_at !== null) {
+        res.status(400).json({ error: 'Invalid or already used password reset token.' });
+        return;
+      }
+      if (Number(tokenRow.expires_at) < Date.now()) {
+        res.status(410).json({ error: 'This password reset link has expired. Please request a new reset link.' });
+        return;
+      }
+
+      const passwordHash = hashPassword(rawNewPass);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare('UPDATE students SET password_hash = ?, password_reset_requested = 0 WHERE id = ?').run(
+          passwordHash,
+          tokenRow.student_id
+        );
+        db.prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE id = ?").run(tokenRow.id);
+        revokeAllUserSessions(tokenRow.student_id, 'student');
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+
+      res.json({
+        ok: true,
+        message: 'Your password has been reset successfully. Please log in with your new password.',
+      });
+    } catch (error) {
+      console.error('Reset password error:', error);
+      res.status(500).json({ error: 'Failed to reset password.' });
     }
   });
 
@@ -431,8 +546,13 @@ export function registerApiRoutes(app: Express): void {
       const cleanEmail = String(email || '').trim().toLowerCase();
       const rawPass = String(password || '');
 
-      if (!cleanName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || rawPass.length < 6) {
-        res.status(400).json({ error: 'Valid name, email, and password (min 6 characters) are required.' });
+      if (!cleanName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        res.status(400).json({ error: 'Valid name and email address are required.' });
+        return;
+      }
+      const passwordError = validateStrongPassword(rawPass);
+      if (passwordError) {
+        res.status(400).json({ error: passwordError });
         return;
       }
       if (confirm_password !== undefined && String(confirm_password) !== rawPass) {
@@ -455,8 +575,8 @@ export function registerApiRoutes(app: Express): void {
         const adminId = Number(result.lastInsertRowid);
         db.exec('COMMIT');
 
-        const token = signSessionToken({ id: adminId, role: 'admin', email: cleanEmail });
-        setSessionCookie(req, res, token);
+        const token = createServerSession({ id: adminId, role: 'admin', email: cleanEmail }, true);
+        setSessionCookie(req, res, token, true);
         res.status(201).json({
           token,
           user: { id: adminId, full_name: cleanName, email: cleanEmail, role: 'admin', admin_role: 'super_admin' },
@@ -497,8 +617,8 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      const token = signSessionToken({ id: Number(admin.id), role: 'admin', email: String(admin.email) });
-      setSessionCookie(req, res, token);
+      const token = createServerSession({ id: Number(admin.id), role: 'admin', email: String(admin.email) }, true);
+      setSessionCookie(req, res, token, true);
       res.json({
         token,
         user: {
@@ -516,6 +636,7 @@ export function registerApiRoutes(app: Express): void {
   });
 
   app.post('/api/auth/logout', (req: Request, res: Response) => {
+    revokeSessionFromRequest(req);
     clearSessionCookie(req, res);
     res.json({ ok: true });
   });
@@ -546,6 +667,7 @@ export function registerApiRoutes(app: Express): void {
           `).run(student.id);
           db.prepare('DELETE FROM teams WHERE leader_student_id = ?').run(student.id);
           db.prepare('DELETE FROM students WHERE id = ?').run(student.id);
+          revokeAllUserSessions(student.id, 'student');
           db.exec('COMMIT');
         } catch (err) {
           db.exec('ROLLBACK');
@@ -568,6 +690,7 @@ export function registerApiRoutes(app: Express): void {
         try {
           db.prepare('UPDATE attendance SET marked_by_admin_id = NULL WHERE marked_by_admin_id = ?').run(admin.id);
           db.prepare('DELETE FROM admins WHERE id = ?').run(admin.id);
+          revokeAllUserSessions(admin.id, 'admin');
           db.exec('COMMIT');
         } catch (err) {
           db.exec('ROLLBACK');
@@ -1918,18 +2041,26 @@ export function registerApiRoutes(app: Express): void {
       }
       const { is_active, new_password } = req.body as Record<string, unknown>;
       if (new_password !== undefined) {
-        if (typeof new_password !== 'string' || new_password.length < 6) {
-          res.status(400).json({ error: 'New password must be at least 6 characters.' });
+        const passwordError = validateStrongPassword(String(new_password));
+        if (passwordError) {
+          res.status(400).json({ error: passwordError });
           return;
         }
-        const hash = hashPassword(new_password);
+        const hash = hashPassword(String(new_password));
         db.prepare('UPDATE students SET password_hash = ?, password_reset_requested = 0 WHERE id = ?').run(
           hash,
           studentId
         );
+        db.prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE student_id = ? AND used_at IS NULL").run(
+          studentId
+        );
+        revokeAllUserSessions(studentId, 'student');
       }
       if (is_active !== undefined) {
         db.prepare('UPDATE students SET is_active = ? WHERE id = ?').run(is_active ? 1 : 0, studentId);
+        if (!is_active) {
+          revokeAllUserSessions(studentId, 'student');
+        }
       }
       res.json({ ok: true });
     } catch (error) {

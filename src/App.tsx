@@ -47,9 +47,19 @@ function readInitialLang(): LanguageCode {
   return 'en';
 }
 
+function readInitialResetToken(): string {
+  try {
+    return new URLSearchParams(window.location.search).get('reset_token') || '';
+  } catch {
+    return '';
+  }
+}
+
 export default function App() {
+  const [initialResetToken] = useState<string>(readInitialResetToken);
   const [lang, setLang] = useState<LanguageCode>(readInitialLang);
-  const [view, setView] = useState<AppView>('home');
+  const [view, setView] = useState<AppView>(initialResetToken ? 'login' : 'home');
+  const [authNotice, setAuthNotice] = useState<{ usn?: string; message: string } | null>(null);
 
   const [user, setUser] = useState<UserSession | null>(null);
   const [hasClaimedAdmin, setHasClaimedAdmin] = useState(true);
@@ -358,6 +368,14 @@ export default function App() {
                 lang={lang}
                 logoUrl={settings.college_logo_data_url}
                 hasClaimedAdmin={hasClaimedAdmin}
+                initialResetToken={initialResetToken}
+                authNotice={authNotice}
+                onClearAuthNotice={() => setAuthNotice(null)}
+                onSignupSuccess={(registeredUsn, message) => {
+                  setAuthNotice({ usn: registeredUsn, message });
+                  setView('login');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
                 onChangeLang={handleLanguageChange}
                 onNavigate={handleNavigate}
                 onAuthenticated={handleAuthenticated}

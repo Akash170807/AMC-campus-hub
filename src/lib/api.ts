@@ -14,6 +14,8 @@ import type {
   WaitingListItem,
 } from '../types.ts';
 
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+
 let inMemoryAuthToken: string | null = null;
 
 export function setAuthToken(token: string | null): void {
@@ -40,7 +42,8 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${inMemoryAuthToken}`);
   }
 
-  const res = await fetch(url, {
+  const targetUrl = url.startsWith('http://') || url.startsWith('https://') ? url : `${API_BASE}${url}`;
+  const res = await fetch(targetUrl, {
     ...options,
     headers,
     credentials: 'include',
@@ -158,18 +161,17 @@ export async function studentSignup(payload: {
   password: string;
   confirm_password: string;
   preferred_lang: LanguageCode;
-}): Promise<UserSession> {
-  const data = await apiFetch<{ token: string; user: UserSession }>('/api/auth/student/signup', {
+}): Promise<{ ok: boolean; usn: string; message: string }> {
+  return apiFetch<{ ok: boolean; usn: string; message: string }>('/api/auth/student/signup', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
-  setAuthToken(data.token);
-  return data.user;
 }
 
 export async function studentLogin(payload: {
   usn: string;
   password: string;
+  remember_me: boolean;
   preferred_lang: LanguageCode;
 }): Promise<UserSession> {
   const data = await apiFetch<{ token: string; user: UserSession }>('/api/auth/student/login', {
@@ -180,8 +182,22 @@ export async function studentLogin(payload: {
   return data.user;
 }
 
-export async function studentForgotPassword(payload: { usn: string; email: string }): Promise<string> {
-  const data = await apiFetch<{ message: string }>('/api/auth/student/forgot-password', {
+export async function studentForgotPassword(payload: {
+  usn: string;
+  email: string;
+}): Promise<{ ok: boolean; emailSent: boolean; message: string }> {
+  return apiFetch<{ ok: boolean; emailSent: boolean; message: string }>('/api/auth/student/forgot-password', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function studentResetPassword(payload: {
+  token: string;
+  new_password: string;
+  confirm_password: string;
+}): Promise<string> {
+  const data = await apiFetch<{ ok: boolean; message: string }>('/api/auth/student/reset-password', {
     method: 'POST',
     body: JSON.stringify(payload),
   });

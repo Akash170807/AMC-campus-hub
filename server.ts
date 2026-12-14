@@ -3,6 +3,7 @@ import express from 'express';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { initDatabase } from './src/server/db.ts';
+import { corsMiddleware } from './src/server/auth.ts';
 import { registerApiRoutes } from './src/server/routes.ts';
 
 async function startServer() {
@@ -11,6 +12,7 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '25mb' }));
+  app.use('/api', corsMiddleware);
 
   registerApiRoutes(app);
 

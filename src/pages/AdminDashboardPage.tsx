@@ -1188,15 +1188,15 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                             <div className="inline-flex items-center gap-1.5">
                               <input
                                 type="password"
-                                minLength={6}
+                                minLength={8}
                                 value={resetNewPassword}
                                 onChange={(e) => setResetNewPassword(e.target.value)}
-                                placeholder="New password (6+ chars)"
-                                className="h-8 w-40 px-2 text-xs border border-slate-300 rounded"
+                                placeholder="Strong password (8+ chars, Aa1)"
+                                className="h-8 w-44 px-2 text-xs border border-slate-300 rounded"
                               />
                               <button
                                 type="button"
-                                disabled={savingStudentAction || resetNewPassword.length < 6}
+                                disabled={savingStudentAction || resetNewPassword.length < 8}
                                 onClick={async () => {
                                   setErrorBanner('');
                                   setSavingStudentAction(true);

@@ -8,6 +8,7 @@ import {
   formatReadableError,
   studentForgotPassword,
   studentLogin,
+  studentResetPassword,
   studentSignup,
 } from '../lib/api.ts';
 import { getDict, LANGUAGES, type LanguageCode } from '../i18n/index.ts';
@@ -18,6 +19,10 @@ interface AuthPagesProps {
   lang: LanguageCode;
   logoUrl?: string;
   hasClaimedAdmin: boolean;
+  initialResetToken?: string;
+  authNotice?: { usn?: string; message: string } | null;
+  onClearAuthNotice?: () => void;
+  onSignupSuccess?: (usn: string, message: string) => void;
   onChangeLang: (lang: LanguageCode) => void;
   onNavigate: (view: AppView) => void;
   onAuthenticated: (user: UserSession) => void | Promise<void>;
@@ -26,11 +31,31 @@ interface AuthPagesProps {
 
 const DEPARTMENTS = ['CSE', 'ISE', 'AI & ML', 'ECE', 'EEE', 'ME', 'Civil'];
 
+function validateStrongPasswordClient(password: string): string | null {
+  if (password.length < 8) {
+    return 'Password must be at least 8 characters long.';
+  }
+  if (!/[A-Z]/.test(password)) {
+    return 'Password must include at least one uppercase letter.';
+  }
+  if (!/[a-z]/.test(password)) {
+    return 'Password must include at least one lowercase letter.';
+  }
+  if (!/[0-9]/.test(password)) {
+    return 'Password must include at least one number.';
+  }
+  return null;
+}
+
 export const AuthPages: React.FC<AuthPagesProps> = ({
   mode,
   lang,
   logoUrl,
   hasClaimedAdmin: initialHasClaimedAdmin,
+  initialResetToken = '',
+  authNotice = null,
+  onClearAuthNotice,
+  onSignupSuccess,
   onChangeLang,
   onNavigate,
   onAuthenticated,
@@ -40,16 +65,22 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [loading, setLoading] = useState(false);
-  const [forgotMode, setForgotMode] = useState(false);
+  const [forgotMode, setForgotMode] = useState(Boolean(initialResetToken));
+  const [resetTokenMode, setResetTokenMode] = useState(Boolean(initialResetToken));
 
   // Student Login state
   const [loginUsn, setLoginUsn] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [rememberMe, setRememberMe] = useState(false);
   const [showLoginPass, setShowLoginPass] = useState(false);
 
-  // Forgot Password state
+  // Forgot & Reset Password state
   const [resetUsn, setResetUsn] = useState('');
   const [resetEmail, setResetEmail] = useState('');
+  const [resetToken, setResetToken] = useState(initialResetToken);
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+  const [showResetPass, setShowResetPass] = useState(false);
 
   // Student Signup state
   const [fullName, setFullName] = useState('');
@@ -75,10 +106,29 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
   }, [initialHasClaimedAdmin]);
 
   useEffect(() => {
+    if (initialResetToken) {
+      setForgotMode(true);
+      setResetTokenMode(true);
+      setResetToken(initialResetToken);
+    }
+  }, [initialResetToken]);
+
+  useEffect(() => {
+    if (mode === 'login' && authNotice?.message) {
+      setSuccessMsg(authNotice.message);
+      if (authNotice.usn) {
+        setLoginUsn(authNotice.usn);
+      }
+      onClearAuthNotice?.();
+    }
+  }, [mode, authNotice, onClearAuthNotice]);
+
+  useEffect(() => {
     setError('');
-    setSuccessMsg('');
     if (mode !== 'login') {
+      setSuccessMsg('');
       setForgotMode(false);
+      setResetTokenMode(false);
     }
     if (mode === 'admin-login') {
       void fetchAdminStatus()
@@ -118,6 +168,7 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
       const session = await studentLogin({
         usn: loginUsn.trim().toUpperCase(),
         password: loginPassword,
+        remember_me: rememberMe,
         preferred_lang: lang,
       });
       await onAuthenticated(session);
@@ -134,11 +185,49 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
     setSuccessMsg('');
     setLoading(true);
     try {
-      const message = await studentForgotPassword({
+      const res = await studentForgotPassword({
         usn: resetUsn.trim().toUpperCase(),
         email: resetEmail.trim().toLowerCase(),
       });
+      setSuccessMsg(res.message);
+    } catch (err) {
+      setError(formatReadableError(err, t.common.errorGeneric));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResetPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setSuccessMsg('');
+    const passError = validateStrongPasswordClient(resetNewPassword);
+    if (passError) {
+      setError(passError);
+      return;
+    }
+    if (resetNewPassword !== resetConfirmPassword) {
+      setError('Passwords do not match.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const message = await studentResetPassword({
+        token: resetToken.trim(),
+        new_password: resetNewPassword,
+        confirm_password: resetConfirmPassword,
+      });
+      setResetToken('');
+      setResetNewPassword('');
+      setResetConfirmPassword('');
+      setResetTokenMode(false);
+      setForgotMode(false);
       setSuccessMsg(message);
+      if (typeof window !== 'undefined' && window.location.search.includes('reset_token=')) {
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.delete('reset_token');
+        window.history.replaceState({}, '', nextUrl.toString());
+      }
     } catch (err) {
       setError(formatReadableError(err, t.common.errorGeneric));
     } finally {
@@ -150,28 +239,55 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
     e.preventDefault();
     setError('');
     setSuccessMsg('');
-    if (password.length < 6) {
-      setError('Password must be at least 6 characters.');
+
+    const cleanName = fullName.trim();
+    const cleanUsn = usn.trim().toUpperCase();
+    const cleanEmail = email.trim().toLowerCase();
+
+    if (cleanName.length < 2) {
+      setError('Please enter your full name.');
+      return;
+    }
+    if (!/^[A-Z0-9]{6,15}$/.test(cleanUsn)) {
+      setError('Enter a valid alphanumeric USN (6 to 15 characters).');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError('Enter a valid email address.');
+      return;
+    }
+    const passError = validateStrongPasswordClient(password);
+    if (passError) {
+      setError(passError);
       return;
     }
     if (password !== confirmPassword) {
       setError('Passwords do not match.');
       return;
     }
+
     setLoading(true);
     try {
-      const session = await studentSignup({
-        full_name: fullName.trim(),
-        usn: usn.trim().toUpperCase(),
+      const res = await studentSignup({
+        full_name: cleanName,
+        usn: cleanUsn,
         department,
         year,
         section,
-        email: email.trim().toLowerCase(),
+        email: cleanEmail,
         password,
         confirm_password: confirmPassword,
         preferred_lang: lang,
       });
-      await onAuthenticated(session);
+      setPassword('');
+      setConfirmPassword('');
+      if (onSignupSuccess) {
+        onSignupSuccess(res.usn, res.message);
+      } else {
+        setLoginUsn(res.usn);
+        setSuccessMsg(res.message);
+        onNavigate('login');
+      }
     } catch (err) {
       setError(formatReadableError(err, t.common.errorGeneric));
     } finally {
@@ -184,8 +300,9 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
     setError('');
     setSuccessMsg('');
     if (!hasClaimedAdmin) {
-      if (adminPassword.length < 6) {
-        setError('Administrator password must be at least 6 characters.');
+      const passError = validateStrongPasswordClient(adminPassword);
+      if (passError) {
+        setError(passError);
         return;
       }
       if (adminPassword !== adminConfirmPassword) {
@@ -227,7 +344,9 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
       : mode === 'signup'
       ? t.auth.studentSignupTitle
       : forgotMode
-      ? t.auth.forgotTitle
+      ? resetTokenMode
+        ? t.auth.resetPasswordTitle
+        : t.auth.forgotTitle
       : t.auth.studentLoginTitle;
 
   return (
@@ -257,7 +376,7 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
           </div>
         )}
 
-        {/* STUDENT LOGIN (USN + PASSWORD) */}
+        {/* STUDENT LOGIN (USN + PASSWORD + REMEMBER ME) */}
         {mode === 'login' && !forgotMode && (
           <form onSubmit={handleStudentLoginSubmit} className="space-y-4">
             <div>
@@ -287,6 +406,7 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
                     setError('');
                     setSuccessMsg('');
                     setResetUsn(loginUsn);
+                    setResetTokenMode(false);
                     setForgotMode(true);
                   }}
                   className="text-xs font-semibold text-[#B4690E] hover:underline"
@@ -314,6 +434,17 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
                 </button>
               </div>
             </div>
+
+            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+              <input
+                id="student-remember-me"
+                type="checkbox"
+                checked={rememberMe}
+                onChange={(e) => setRememberMe(e.target.checked)}
+                className="w-4 h-4 rounded border-slate-300 text-[#0B1D3A] focus:ring-[#0B1D3A]"
+              />
+              <span>{t.auth.rememberMe}</span>
+            </label>
 
             <button
               type="submit"
@@ -344,7 +475,7 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
         )}
 
         {/* STUDENT FORGOT PASSWORD REQUEST */}
-        {mode === 'login' && forgotMode && (
+        {mode === 'login' && forgotMode && !resetTokenMode && (
           <form onSubmit={handleForgotPasswordSubmit} className="space-y-4">
             <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 text-xs text-slate-600 leading-relaxed flex items-start gap-2.5">
               <KeyRound className="w-4 h-4 text-[#D98A16] shrink-0 mt-0.5" />
@@ -389,11 +520,114 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
               {loading ? t.common.loading : t.auth.submitReset}
             </button>
 
+            <div className="flex flex-col items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setError('');
+                  setSuccessMsg('');
+                  setResetTokenMode(true);
+                }}
+                className="text-xs font-semibold text-[#B4690E] hover:underline"
+              >
+                {t.auth.haveResetToken}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setError('');
+                  setSuccessMsg('');
+                  setForgotMode(false);
+                }}
+                className="w-full py-1.5 text-xs font-semibold text-slate-600 hover:text-[#0B1D3A] inline-flex items-center justify-center gap-1.5"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                {t.auth.backToLogin}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* STUDENT RESET PASSWORD VIA TIME-LIMITED TOKEN */}
+        {mode === 'login' && forgotMode && resetTokenMode && (
+          <form onSubmit={handleResetPasswordSubmit} className="space-y-4">
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 text-xs text-slate-600 leading-relaxed flex items-start gap-2.5">
+              <KeyRound className="w-4 h-4 text-[#D98A16] shrink-0 mt-0.5" />
+              <span>{t.auth.resetPasswordDesc}</span>
+            </div>
+
+            <div>
+              <label htmlFor="reset-token-input" className="block text-xs font-semibold text-slate-700 mb-1">
+                {t.auth.resetTokenLabel}
+              </label>
+              <input
+                id="reset-token-input"
+                type="text"
+                required
+                value={resetToken}
+                onChange={(e) => setResetToken(e.target.value)}
+                placeholder="Paste verification token"
+                className="w-full h-10 px-3 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:border-[#0B1D3A]"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="reset-new-password" className="block text-xs font-semibold text-slate-700 mb-1">
+                {t.auth.newPassword}
+              </label>
+              <div className="relative">
+                <input
+                  id="reset-new-password"
+                  type={showResetPass ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  value={resetNewPassword}
+                  onChange={(e) => setResetNewPassword(e.target.value)}
+                  className="w-full h-10 pl-3 pr-9 text-sm border border-slate-300 rounded-lg"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowResetPass((v) => !v)}
+                  aria-label={showResetPass ? 'Hide password' : 'Show password'}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-[#0B1D3A]"
+                >
+                  {showResetPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1">{t.auth.strongPasswordHint}</p>
+            </div>
+
+            <div>
+              <label htmlFor="reset-confirm-password" className="block text-xs font-semibold text-slate-700 mb-1">
+                {t.auth.confirmPassword}
+              </label>
+              <input
+                id="reset-confirm-password"
+                type={showResetPass ? 'text' : 'password'}
+                required
+                minLength={8}
+                autoComplete="new-password"
+                value={resetConfirmPassword}
+                onChange={(e) => setResetConfirmPassword(e.target.value)}
+                className="w-full h-10 px-3 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full h-11 rounded-lg bg-[#0B1D3A] text-white text-sm font-semibold hover:bg-[#162E54] transition-colors disabled:opacity-60"
+            >
+              {loading ? t.common.loading : t.auth.resetPasswordBtn}
+            </button>
+
             <button
               type="button"
               onClick={() => {
                 setError('');
                 setSuccessMsg('');
+                setResetTokenMode(false);
                 setForgotMode(false);
               }}
               className="w-full py-2 text-xs font-semibold text-slate-600 hover:text-[#0B1D3A] inline-flex items-center justify-center gap-1.5"
@@ -517,7 +751,7 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
                     id="signup-password"
                     type={showSignupPass ? 'text' : 'password'}
                     required
-                    minLength={6}
+                    minLength={8}
                     autoComplete="new-password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
@@ -541,7 +775,7 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
                   id="signup-confirm-password"
                   type={showSignupPass ? 'text' : 'password'}
                   required
-                  minLength={6}
+                  minLength={8}
                   autoComplete="new-password"
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
@@ -549,6 +783,7 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
                 />
               </div>
             </div>
+            <p className="text-[11px] text-slate-500 -mt-2">{t.auth.strongPasswordHint}</p>
 
             <button
               type="submit"
@@ -637,7 +872,7 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
                   id="admin-password"
                   type={showAdminPass ? 'text' : 'password'}
                   required
-                  minLength={6}
+                  minLength={hasClaimedAdmin ? 6 : 8}
                   autoComplete={hasClaimedAdmin ? 'current-password' : 'new-password'}
                   value={adminPassword}
                   onChange={(e) => setAdminPassword(e.target.value)}
@@ -652,6 +887,7 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
                   {showAdminPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
+              {!hasClaimedAdmin && <p className="text-[11px] text-slate-500 mt-1">{t.auth.strongPasswordHint}</p>}
             </div>
 
             {!hasClaimedAdmin && (
@@ -663,7 +899,7 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
                   id="admin-confirm-password"
                   type={showAdminPass ? 'text' : 'password'}
                   required
-                  minLength={6}
+                  minLength={8}
                   autoComplete="new-password"
                   value={adminConfirmPassword}
                   onChange={(e) => setAdminConfirmPassword(e.target.value)}
