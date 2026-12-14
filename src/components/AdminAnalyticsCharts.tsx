@@ -1,7 +1,7 @@
 import React from 'react';
 
 interface EventStat {
-  id: string;
+  id: number;
   title_en: string;
   max_seats: number;
   registered_count: number;

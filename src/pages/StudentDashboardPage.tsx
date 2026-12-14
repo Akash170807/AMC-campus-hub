@@ -3,11 +3,11 @@ import { Award, Bell, Calendar, Check, Download, MapPin, QrCode, Save, Ticket, T
 import {
   cancelRegistration,
   confirmWaitlistSeat,
-  eraseOwnAccountProfile,
-  markStudentNotificationsRead,
-  upsertStudentProfile,
-} from '../lib/campusFirestore.ts';
-import { auth, formatReadableError } from '../lib/firebase.ts';
+  eraseOwnAccount,
+  formatReadableError,
+  markNotificationsRead,
+  updateStudentProfile,
+} from '../lib/api.ts';
 import { downloadCertificatePdf } from '../lib/pdfCertificate.ts';
 import { getDict, LANGUAGES, pickLocalized, type LanguageCode } from '../i18n/index.ts';
 import type {
@@ -61,6 +61,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
   const [tab, setTab] = useState<StudentTab>('overview');
   const [actionMsg, setActionMsg] = useState('');
   const [confirmErase, setConfirmErase] = useState(false);
+  const [erasePassword, setErasePassword] = useState('');
   const [eraseError, setEraseError] = useState('');
   const [erasing, setErasing] = useState(false);
 
@@ -74,12 +75,12 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
 
   const confirmedRegs = registrations.filter((r) => r.status === 'confirmed');
   const upcomingConfirmed = confirmedRegs.filter((r) => r.event_status === 'upcoming');
-  const unreadCount = notifications.filter((n) => !n.is_read && n.student_uid !== null).length;
+  const unreadCount = notifications.filter((n) => !n.is_read && n.student_id !== null).length;
 
   const handleCancel = async (reg: StudentRegistration) => {
     setActionMsg('');
     try {
-      await cancelRegistration(reg);
+      await cancelRegistration(reg.id);
       setActionMsg('Registration cancelled and seat released.');
       await onRefreshDashboard();
     } catch (err) {
@@ -90,9 +91,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
   const handleConfirmWaitlist = async (waitItem: WaitingListItem) => {
     setActionMsg('');
     try {
-      const ev = events.find((e) => e.id === waitItem.event_id);
-      if (!ev) throw new Error('Event details not found.');
-      await confirmWaitlistSeat(waitItem, ev, student);
+      await confirmWaitlistSeat(waitItem.id);
       setActionMsg('Seat confirmed from waiting list!');
       await onRefreshDashboard();
     } catch (err) {
@@ -101,7 +100,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
   };
 
   const handleMarkAllRead = async () => {
-    await markStudentNotificationsRead(student.uid, notifications);
+    await markNotificationsRead();
     await onRefreshDashboard();
   };
 
@@ -429,7 +428,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
           ) : (
             <div className="divide-y divide-slate-100">
               {notifications.map((n) => (
-                <div key={n.id} className={`py-3.5 ${!n.is_read && n.student_uid !== null ? 'bg-amber-50/40 px-3 rounded-lg' : ''}`}>
+                <div key={n.id} className={`py-3.5 ${!n.is_read && n.student_id !== null ? 'bg-amber-50/40 px-3 rounded-lg' : ''}`}>
                   <div className="flex items-center justify-between gap-2">
                     <p className="font-semibold text-sm text-[#0B1D3A]">
                       {pickLocalized(lang, n.title_en, n.title_kn, n.title_hi)}
@@ -457,11 +456,10 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
           <form
             onSubmit={async (e) => {
               e.preventDefault();
-              if (!auth.currentUser) return;
               setSavingProfile(true);
               setActionMsg('');
               try {
-                const updated = await upsertStudentProfile(auth.currentUser, {
+                const updated = await updateStudentProfile({
                   full_name: editName,
                   usn: editUsn,
                   department: editDept,
@@ -470,7 +468,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
                   preferred_lang: lang,
                 });
                 onProfileUpdated(updated);
-                setActionMsg('Your student profile has been saved across all devices.');
+                setActionMsg('Your student profile has been saved.');
               } catch (err) {
                 setActionMsg(formatReadableError(err, 'Unable to update profile.'));
               } finally {
@@ -581,18 +579,25 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
             ) : (
               <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 space-y-2.5">
                 <p className="text-xs font-semibold text-red-800">
-                  Are you sure you want to permanently erase your stored student profile?
+                  Enter your current password to permanently erase your student profile and registrations:
                 </p>
+                <input
+                  type="password"
+                  value={erasePassword}
+                  onChange={(e) => setErasePassword(e.target.value)}
+                  placeholder="Current password"
+                  className="w-full h-9 px-3 text-xs border border-red-200 rounded-md bg-white"
+                />
                 {eraseError && <p className="text-xs text-red-700">{eraseError}</p>}
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    disabled={erasing}
+                    disabled={erasing || !erasePassword}
                     onClick={async () => {
                       setEraseError('');
                       setErasing(true);
                       try {
-                        await eraseOwnAccountProfile(student.uid, 'student');
+                        await eraseOwnAccount(erasePassword);
                         await onAccountErased();
                       } catch (err) {
                         setEraseError(formatReadableError(err, 'Unable to erase profile.'));
@@ -600,7 +605,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
                         setErasing(false);
                       }
                     }}
-                    className="px-3 py-1.5 text-xs font-semibold rounded-md bg-red-600 text-white hover:bg-red-700"
+                    className="px-3 py-1.5 text-xs font-semibold rounded-md bg-red-600 text-white hover:bg-red-700 disabled:opacity-50"
                   >
                     {erasing ? t.common.loading : 'Confirm Erase'}
                   </button>
@@ -608,6 +613,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
                     type="button"
                     onClick={() => {
                       setConfirmErase(false);
+                      setErasePassword('');
                       setEraseError('');
                     }}
                     className="px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white text-slate-700"

@@ -23,7 +23,7 @@ import { AdminAnalyticsCharts } from '../components/AdminAnalyticsCharts.tsx';
 import { BrandMark } from '../components/BrandMark.tsx';
 import {
   broadcastNotification,
-  compressImageForFirestore,
+  compressImageFile,
   createAnnouncement,
   createCategory,
   createEvent,
@@ -31,18 +31,18 @@ import {
   deleteAnnouncement,
   deleteEvent,
   deleteVenue,
-  eraseOwnAccountProfile,
+  eraseOwnAccount,
   fetchAdminOverviewData,
+  formatReadableError,
   generateMissingCertificates,
   offerWaitlistSeat,
   saveSiteSettings,
   scanQrAndMarkAttendance,
-  toggleStudentActiveStatus,
   updateEvent,
+  updateStudentAccount,
   updateVenue,
   type AdminOverviewData,
-} from '../lib/campusFirestore.ts';
-import { auth, formatReadableError } from '../lib/firebase.ts';
+} from '../lib/api.ts';
 import { downloadCertificatePdf } from '../lib/pdfCertificate.ts';
 import { getDict, type LanguageCode } from '../i18n/index.ts';
 import type {
@@ -107,11 +107,11 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const [errorBanner, setErrorBanner] = useState('');
 
   // Event Form state
-  const [editingEventId, setEditingEventId] = useState<string | null>(null);
+  const [editingEventId, setEditingEventId] = useState<number | null>(null);
   const [showEventForm, setShowEventForm] = useState(false);
   const [evForm, setEvForm] = useState({
-    category_id: categories[0]?.id || '',
-    venue_id: venues[0]?.id || '',
+    category_id: categories[0]?.id || 0,
+    venue_id: venues[0]?.id || 0,
     title_en: '',
     title_kn: '',
     title_hi: '',
@@ -173,7 +173,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
   // Venue Form state
   const [venueForm, setVenueForm] = useState({
-    id: null as string | null,
+    id: null as number | null,
     name_en: '',
     name_kn: '',
     name_hi: '',
@@ -195,8 +195,14 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const [waitlistHours, setWaitlistHours] = useState(Number(settings.waitlist_claim_hours || 12));
   const [savingLogo, setSavingLogo] = useState(false);
 
+  // Student password reset state
+  const [resettingStudentId, setResettingStudentId] = useState<number | null>(null);
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [savingStudentAction, setSavingStudentAction] = useState(false);
+
   // Erase admin account confirmation
   const [confirmEraseAccount, setConfirmEraseAccount] = useState(false);
+  const [eraseAccountPassword, setEraseAccountPassword] = useState('');
   const [eraseAccountError, setEraseAccountError] = useState('');
   const [erasingAccount, setErasingAccount] = useState(false);
 
@@ -208,15 +214,15 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
   const loadAdminOverview = useCallback(async () => {
     try {
-      const res = await fetchAdminOverviewData(events);
+      const res = await fetchAdminOverviewData();
       setData(res);
     } catch (err) {
       setErrorBanner(formatReadableError(err));
     }
-  }, [events]);
+  }, []);
 
   useEffect(() => {
-    loadAdminOverview();
+    void loadAdminOverview();
   }, [loadAdminOverview]);
 
   useEffect(() => {
@@ -224,10 +230,10 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       ...prev,
       category_id: categories.some((c) => c.id === prev.category_id)
         ? prev.category_id
-        : categories[0]?.id || '',
+        : categories[0]?.id || 0,
       venue_id: venues.some((v) => v.id === prev.venue_id)
         ? prev.venue_id
-        : venues[0]?.id || '',
+        : venues[0]?.id || 0,
     }));
   }, [categories, venues]);
 
@@ -236,8 +242,8 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     setStatusBanner('');
     setSavingLogo(true);
     try {
-      const dataUrl = await compressImageForFirestore(file);
-      await saveSiteSettings(settings, { college_logo_data_url: dataUrl });
+      const dataUrl = await compressImageFile(file);
+      await saveSiteSettings({ college_logo_data_url: dataUrl });
       setLogoPreview(dataUrl);
       setStatusBanner(t.admin.logoUpdated);
       await onRefreshPublic();
@@ -253,7 +259,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     setStatusBanner('');
     setSavingLogo(true);
     try {
-      await saveSiteSettings(settings, { college_logo_data_url: '' });
+      await saveSiteSettings({ college_logo_data_url: '' });
       setLogoPreview('');
       setStatusBanner('AMC College logo reset to default emblem.');
       await onRefreshPublic();
@@ -282,12 +288,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       setStatusBanner('');
       setScanResult(null);
       try {
-        const res = await scanQrAndMarkAttendance(
-          rawQr,
-          scanEventId || null,
-          auth.currentUser?.uid || adminUser.uid,
-          events
-        );
+        const res = await scanQrAndMarkAttendance(rawQr, scanEventId ? Number(scanEventId) : null);
         setScanResult({
           ...res.registration,
           certificate_code: res.certificate_code,
@@ -300,7 +301,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         setErrorBanner(formatReadableError(err));
       }
     },
-    [scanEventId, adminUser.uid, events, loadAdminOverview]
+    [scanEventId, loadAdminOverview]
   );
 
   const startCamera = async () => {
@@ -382,8 +383,8 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const resetEventForm = () => {
     setEditingEventId(null);
     setEvForm({
-      category_id: categories[0]?.id || '',
-      venue_id: venues[0]?.id || '',
+      category_id: categories[0]?.id || 0,
+      venue_id: venues[0]?.id || 0,
       title_en: '',
       title_kn: '',
       title_hi: '',
@@ -411,12 +412,11 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     setStatusBanner('');
     try {
       if (editingEventId) {
-        const existingEv = events.find((item) => item.id === editingEventId);
-        await updateEvent(editingEventId, evForm, existingEv?.registered_count ?? 0);
-        setStatusBanner('Event updated and saved permanently to cloud database.');
+        await updateEvent(editingEventId, evForm);
+        setStatusBanner('Event updated and saved to database.');
       } else {
         await createEvent(evForm);
-        setStatusBanner('New event created and saved permanently to cloud database.');
+        setStatusBanner('New event created and saved to database.');
       }
       setShowEventForm(false);
       resetEventForm();
@@ -426,7 +426,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     }
   };
 
-  const handleDeleteEvent = async (id: string) => {
+  const handleDeleteEvent = async (id: number) => {
     setErrorBanner('');
     setStatusBanner('');
     try {
@@ -741,7 +741,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                   <select
                     value={evForm.category_id}
-                    onChange={(e) => setEvForm({ ...evForm, category_id: e.target.value })}
+                    onChange={(e) => setEvForm({ ...evForm, category_id: Number(e.target.value) })}
                     className="h-10 px-2.5 text-xs border border-slate-300 rounded-lg bg-white"
                   >
                     {categories.map((c) => (
@@ -752,11 +752,11 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   </select>
                   <select
                     value={evForm.venue_id}
-                    onChange={(e) => setEvForm({ ...evForm, venue_id: e.target.value })}
+                    onChange={(e) => setEvForm({ ...evForm, venue_id: Number(e.target.value) })}
                     className="h-10 px-2.5 text-xs border border-slate-300 rounded-lg bg-white"
                   >
                     {venues.length === 0 ? (
-                      <option value="">No Venues Yet</option>
+                      <option value={0}>No Venues Yet</option>
                     ) : (
                       venues.map((v) => (
                         <option key={v.id} value={v.id}>
@@ -890,7 +890,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                         const file = e.target.files?.[0];
                         e.target.value = '';
                         if (file) {
-                          const url = await compressImageForFirestore(file);
+                          const url = await compressImageFile(file);
                           setEvForm((prev) => ({ ...prev, image_url: url }));
                         }
                       }}
@@ -1169,34 +1169,96 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                           {s.department} · Yr {s.year} ({s.section})
                         </td>
                         <td className="py-3 px-4 text-slate-600">{s.email}</td>
-                        <td className="py-3 px-4">
+                        <td className="py-3 px-4 space-y-1">
                           <span
-                            className={`text-xs font-semibold ${
+                            className={`text-xs font-semibold block ${
                               s.is_active ? 'text-emerald-700' : 'text-red-600'
                             }`}
                           >
                             {s.is_active ? 'Active' : 'Inactive'}
                           </span>
+                          {s.password_reset_requested && (
+                            <span className="inline-block text-[11px] font-semibold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded">
+                              Reset Requested
+                            </span>
+                          )}
                         </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              setErrorBanner('');
-                              try {
-                                await toggleStudentActiveStatus(s.uid, !s.is_active);
-                                setStatusBanner(
-                                  `${s.full_name} marked ${!s.is_active ? 'active' : 'inactive'}.`
-                                );
-                                await loadAdminOverview();
-                              } catch (err) {
-                                setErrorBanner(formatReadableError(err));
-                              }
-                            }}
-                            className="text-xs font-semibold text-[#0B1D3A] hover:underline"
-                          >
-                            {s.is_active ? 'Deactivate' : 'Activate'}
-                          </button>
+                        <td className="py-3 px-4 text-right whitespace-nowrap space-y-2">
+                          {resettingStudentId === s.id ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <input
+                                type="password"
+                                minLength={6}
+                                value={resetNewPassword}
+                                onChange={(e) => setResetNewPassword(e.target.value)}
+                                placeholder="New password (6+ chars)"
+                                className="h-8 w-40 px-2 text-xs border border-slate-300 rounded"
+                              />
+                              <button
+                                type="button"
+                                disabled={savingStudentAction || resetNewPassword.length < 6}
+                                onClick={async () => {
+                                  setErrorBanner('');
+                                  setSavingStudentAction(true);
+                                  try {
+                                    await updateStudentAccount(s.id, { new_password: resetNewPassword });
+                                    setStatusBanner(`Password updated for ${s.full_name} (${s.usn}).`);
+                                    setResettingStudentId(null);
+                                    setResetNewPassword('');
+                                    await loadAdminOverview();
+                                  } catch (err) {
+                                    setErrorBanner(formatReadableError(err));
+                                  } finally {
+                                    setSavingStudentAction(false);
+                                  }
+                                }}
+                                className="h-8 px-2.5 text-xs font-semibold rounded bg-[#0B1D3A] text-white disabled:opacity-50"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setResettingStudentId(null);
+                                  setResetNewPassword('');
+                                }}
+                                className="h-8 px-2 text-xs font-semibold text-slate-600 hover:underline"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="inline-flex items-center gap-3">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setResettingStudentId(s.id);
+                                  setResetNewPassword('');
+                                }}
+                                className="text-xs font-semibold text-[#B4690E] hover:underline"
+                              >
+                                Reset Password
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  setErrorBanner('');
+                                  try {
+                                    await updateStudentAccount(s.id, { is_active: !s.is_active });
+                                    setStatusBanner(
+                                      `${s.full_name} marked ${!s.is_active ? 'active' : 'inactive'}.`
+                                    );
+                                    await loadAdminOverview();
+                                  } catch (err) {
+                                    setErrorBanner(formatReadableError(err));
+                                  }
+                                }}
+                                className="text-xs font-semibold text-[#0B1D3A] hover:underline"
+                              >
+                                {s.is_active ? 'Deactivate' : 'Activate'}
+                              </button>
+                            </div>
+                          )}
                         </td>
                       </tr>
                     ))
@@ -1428,7 +1490,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   setErrorBanner('');
                   setStatusBanner('');
                   try {
-                    const issued = await generateMissingCertificates(events);
+                    const issued = await generateMissingCertificates();
                     setStatusBanner(`Generated ${issued} new certificate(s) for verified attendees.`);
                     await loadAdminOverview();
                   } catch (err) {
@@ -1519,7 +1581,9 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                       message_hi: '',
                     });
                     setStatusBanner(
-                      count > 0
+                      count === 'all'
+                        ? 'Notification broadcast to all students.'
+                        : Number(count) > 0
                         ? `Notification dispatched (${count} recipient record${count === 1 ? '' : 's'}).`
                         : 'No confirmed registrants found for the selected event.'
                     );
@@ -2057,7 +2121,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                           setErrorBanner('');
                           setStatusBanner('');
                           try {
-                            await deleteVenue(v.id, events);
+                            await deleteVenue(v.id);
                             setStatusBanner('Venue deleted.');
                             await onRefreshPublic();
                           } catch (err) {
@@ -2107,7 +2171,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     onChange={async (e) => {
                       const f = e.target.files?.[0];
                       e.target.value = '';
-                      if (f) setLogoPreview(await compressImageForFirestore(f));
+                      if (f) setLogoPreview(await compressImageFile(f));
                     }}
                   />
                 </label>
@@ -2134,7 +2198,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 onChange={async (e) => {
                   const f = e.target.files?.[0];
                   e.target.value = '';
-                  if (f) setMapPreview(await compressImageForFirestore(f));
+                  if (f) setMapPreview(await compressImageFile(f));
                 }}
                 className="text-xs"
               />
@@ -2160,13 +2224,13 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 setErrorBanner('');
                 setStatusBanner('');
                 try {
-                  await saveSiteSettings(settings, {
+                  await saveSiteSettings({
                     college_logo_data_url: logoPreview,
                     campus_map_image_data_url: mapPreview,
                     waitlist_claim_hours: waitlistHours,
                   });
                   setStatusBanner(
-                    'Settings saved permanently to cloud database and synchronized across navbar, tickets, and certificates.'
+                    'Settings saved to database and synchronized across header, tickets, and certificates.'
                   );
                   await onRefreshPublic();
                 } catch (err) {
@@ -2182,8 +2246,8 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
               <div>
                 <h3 className="text-sm font-bold text-[#0B1D3A]">Administrator Login Persistence</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Your administrator profile ({adminUser.email}) stays stored across logouts, restarts,
-                  and all devices until you explicitly erase it.
+                  Your administrator profile ({adminUser.email}) stays stored in the server database across logouts
+                  and restarts until you explicitly erase it.
                 </p>
               </div>
               {!confirmEraseAccount ? (
@@ -2191,6 +2255,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   type="button"
                   onClick={() => {
                     setConfirmEraseAccount(true);
+                    setEraseAccountPassword('');
                     setEraseAccountError('');
                   }}
                   className="px-4 py-2 text-xs font-semibold rounded-lg border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 inline-flex items-center gap-1.5"
@@ -2201,19 +2266,25 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
               ) : (
                 <div className="p-4 rounded-lg bg-red-50 border border-red-200 space-y-3 max-w-md">
                   <p className="text-xs font-semibold text-red-800">
-                    Confirm permanently erasing your stored administrator profile from the database. You
-                    can re-sign in anytime with your authorized Google account.
+                    Enter your current administrator password to permanently erase this administrator account from the database.
                   </p>
+                  <input
+                    type="password"
+                    value={eraseAccountPassword}
+                    onChange={(e) => setEraseAccountPassword(e.target.value)}
+                    placeholder="Current administrator password"
+                    className="w-full h-9 px-3 text-xs border border-red-200 rounded-md bg-white"
+                  />
                   {eraseAccountError && <p className="text-xs text-red-700">{eraseAccountError}</p>}
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      disabled={erasingAccount}
+                      disabled={erasingAccount || !eraseAccountPassword}
                       onClick={async () => {
                         setEraseAccountError('');
                         setErasingAccount(true);
                         try {
-                          await eraseOwnAccountProfile(adminUser.uid, 'admin');
+                          await eraseOwnAccount(eraseAccountPassword);
                           await onAccountErased();
                         } catch (err) {
                           setEraseAccountError(formatReadableError(err));
@@ -2221,7 +2292,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                           setErasingAccount(false);
                         }
                       }}
-                      className="px-3.5 py-1.5 text-xs font-semibold rounded-md bg-red-600 text-white hover:bg-red-700"
+                      className="px-3.5 py-1.5 text-xs font-semibold rounded-md bg-red-600 text-white hover:bg-red-700 disabled:opacity-50"
                     >
                       {erasingAccount ? t.common.loading : 'Confirm Erase'}
                     </button>
@@ -2229,6 +2300,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                       type="button"
                       onClick={() => {
                         setConfirmEraseAccount(false);
+                        setEraseAccountPassword('');
                         setEraseAccountError('');
                       }}
                       className="px-3.5 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white text-slate-700"

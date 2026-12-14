@@ -8,8 +8,8 @@ interface ExplorerPageProps {
   lang: LanguageCode;
   events: CampusEvent[];
   categories: EventCategory[];
-  registeredEventIds: Set<string>;
-  waitlistedEventIds: Set<string>;
+  registeredEventIds: Set<number>;
+  waitlistedEventIds: Set<number>;
   onSelectRegister: (ev: CampusEvent) => void;
   onJoinWaitlist: (ev: CampusEvent) => void;
   onOpenFeedback?: (ev: CampusEvent) => void;

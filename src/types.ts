@@ -1,8 +1,7 @@
 import type { LanguageCode } from './i18n/index.ts';
 
 export interface UserSession {
-  id: string;
-  uid: string;
+  id: number;
   full_name: string;
   email: string;
   role: 'student' | 'admin';
@@ -16,7 +15,7 @@ export interface UserSession {
 }
 
 export interface EventCategory {
-  id: string;
+  id: number;
   slug: string;
   name_en: string;
   name_kn: string;
@@ -24,7 +23,7 @@ export interface EventCategory {
 }
 
 export interface Venue {
-  id: string;
+  id: number;
   name_en: string;
   name_kn: string;
   name_hi: string;
@@ -43,9 +42,9 @@ export interface Venue {
 }
 
 export interface CampusEvent {
-  id: string;
-  category_id: string;
-  venue_id: string;
+  id: number;
+  category_id: number;
+  venue_id: number;
   category_slug: string;
   category_name_en: string;
   category_name_kn: string;
@@ -85,7 +84,7 @@ export interface CampusEvent {
 }
 
 export interface Announcement {
-  id: string;
+  id: number;
   title_en: string;
   title_kn: string;
   title_hi: string;
@@ -103,10 +102,10 @@ export interface TeamMember {
 }
 
 export interface StudentRegistration {
-  id: string;
+  id: number;
   registration_code: string;
-  event_id: string;
-  student_uid: string;
+  event_id: number;
+  student_id: number;
   student_name: string;
   student_usn: string;
   student_department: string;
@@ -138,11 +137,11 @@ export interface StudentRegistration {
 }
 
 export interface WaitingListItem {
-  id: string;
-  event_id: string;
-  student_uid: string;
-  student_name: string;
-  student_usn: string;
+  id: number;
+  event_id: number;
+  student_id: number;
+  student_name?: string;
+  student_usn?: string;
   position: number;
   status: 'waiting' | 'offered' | 'confirmed' | 'expired' | 'cancelled';
   offer_expires_at: string | null;
@@ -156,8 +155,8 @@ export interface WaitingListItem {
 }
 
 export interface NotificationItem {
-  id: string;
-  student_uid: string | null;
+  id: number;
+  student_id: number | null;
   title_en: string;
   title_kn: string;
   title_hi: string;
@@ -170,11 +169,11 @@ export interface NotificationItem {
 }
 
 export interface CertificateItem {
-  id: string;
+  id: number;
   certificate_code: string;
-  registration_id: string;
-  event_id: string;
-  student_uid: string;
+  registration_id: number;
+  event_id: number;
+  student_id: number;
   issued_at: string;
   title_en: string;
   title_kn: string;
@@ -186,10 +185,10 @@ export interface CertificateItem {
 }
 
 export interface FeedbackItem {
-  id: string;
-  event_id: string;
+  id: number;
+  event_id: number;
   event_title: string;
-  student_uid: string;
+  student_id: number;
   student_name: string;
   usn: string;
   rating: number;
@@ -200,8 +199,7 @@ export interface FeedbackItem {
 }
 
 export interface StudentAccountRecord {
-  id: string;
-  uid: string;
+  id: number;
   full_name: string;
   usn: string;
   department: string;
@@ -212,20 +210,20 @@ export interface StudentAccountRecord {
   is_active: boolean;
   password_reset_requested: boolean;
   created_at: string;
-  updated_at: string;
+  updated_at?: string;
 }
 
 export interface AttendanceRecord {
-  id: string;
-  registration_id: string;
+  id: number;
+  registration_id: number;
   registration_code: string;
-  event_id: string;
+  event_id: number;
   event_title: string;
-  student_uid: string;
+  student_id: number;
   student_name: string;
   usn: string;
   department: string;
-  marked_by_uid: string;
+  marked_by_admin_id: number | null;
   marked_at: string;
 }
 

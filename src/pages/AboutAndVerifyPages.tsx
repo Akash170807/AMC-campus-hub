@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { CheckCircle2, Globe, Search, ShieldCheck } from 'lucide-react';
-import { verifyCertificateByCode } from '../lib/campusFirestore.ts';
-import { formatReadableError } from '../lib/firebase.ts';
+import { formatReadableError, verifyCertificateByCode } from '../lib/api.ts';
 import { getDict, pickLocalized, type LanguageCode } from '../i18n/index.ts';
 import type { AppView, CertificateItem } from '../types.ts';
 

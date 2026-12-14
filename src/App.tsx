@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Footer } from './components/Footer.tsx';
 import { FeedbackModal } from './components/FeedbackModal.tsx';
 import { Navbar } from './components/Navbar.tsx';
@@ -8,16 +7,14 @@ import { RegistrationModal } from './components/RegistrationModal.tsx';
 import { type LanguageCode } from './i18n/index.ts';
 import {
   cancelRegistration,
-  ensureAdminSeedDefaults,
-  fetchPublicCatalog,
+  fetchCurrentUser,
+  fetchPublicBootstrap,
   fetchStudentDashboard,
-  getStudentSession,
+  formatReadableError,
   joinWaitingList,
-  resolveAdminSession,
-  subscribePublicCatalog,
-  updateStudentLanguage,
-} from './lib/campusFirestore.ts';
-import { auth, formatReadableError } from './lib/firebase.ts';
+  logoutSession,
+  updateUserLanguage,
+} from './lib/api.ts';
 import { AboutPage, VerifyCertificatePage } from './pages/AboutAndVerifyPages.tsx';
 import { AdminDashboardPage } from './pages/AdminDashboardPage.tsx';
 import { AuthPages } from './pages/AuthPages.tsx';
@@ -53,18 +50,14 @@ function readInitialLang(): LanguageCode {
 export default function App() {
   const [lang, setLang] = useState<LanguageCode>(readInitialLang);
   const [view, setView] = useState<AppView>('home');
-  const viewRef = useRef<AppView>('home');
-  useEffect(() => {
-    viewRef.current = view;
-  }, [view]);
 
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [user, setUser] = useState<UserSession | null>(null);
+  const [hasClaimedAdmin, setHasClaimedAdmin] = useState(true);
   const [authReady, setAuthReady] = useState(false);
   const [catalogReady, setCatalogReady] = useState(false);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Live Firestore public catalog state
+  // Public catalog state loaded from SQLite backend
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [categories, setCategories] = useState<EventCategory[]>([]);
   const [venues, setVenues] = useState<Venue[]>([]);
@@ -89,94 +82,57 @@ export default function App() {
 
   const loadPublicData = useCallback(async () => {
     try {
-      const catalog = await fetchPublicCatalog();
+      const catalog = await fetchPublicBootstrap();
       setSettings(catalog.settings);
       setCategories(catalog.categories);
       setVenues(catalog.venues);
       setAnnouncements(catalog.announcements);
       setEvents(catalog.events);
+      setHasClaimedAdmin(catalog.hasClaimedAdmin);
     } catch (err) {
       showToast('error', formatReadableError(err));
     }
   }, [showToast]);
 
-  // Real-time Firestore catalog subscription (persists across all devices)
   useEffect(() => {
-    const unsubscribe = subscribePublicCatalog(
-      (catalog) => {
-        setSettings(catalog.settings);
-        setCategories(catalog.categories);
-        setVenues(catalog.venues);
-        setAnnouncements(catalog.announcements);
-        setEvents(catalog.events);
-        setCatalogReady(true);
-      },
-      (err) => {
-        console.error('Public catalog subscription error:', err);
-        setCatalogReady(true);
-      }
-    );
-    return () => unsubscribe();
-  }, []);
-
-  // Firebase Authentication session listener
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
-      setFirebaseUser(fbUser);
-      if (!fbUser) {
-        setUser(null);
-        setRegistrations([]);
-        setWaitingList([]);
-        setNotifications([]);
-        setCertificates([]);
-        setAuthReady(true);
-        return;
-      }
-
+    let active = true;
+    (async () => {
       try {
-        if (viewRef.current === 'admin-login' || viewRef.current === 'admin-dashboard') {
-          const adminSession = await resolveAdminSession(fbUser);
-          if (adminSession) {
-            await ensureAdminSeedDefaults();
-            setUser(adminSession);
-            setAuthReady(true);
-            return;
+        const [catalog, currentUser] = await Promise.all([
+          fetchPublicBootstrap().catch(() => null),
+          fetchCurrentUser().catch(() => null),
+        ]);
+        if (!active) return;
+        if (catalog) {
+          setSettings(catalog.settings);
+          setCategories(catalog.categories);
+          setVenues(catalog.venues);
+          setAnnouncements(catalog.announcements);
+          setEvents(catalog.events);
+          setHasClaimedAdmin(catalog.hasClaimedAdmin);
+        }
+        if (currentUser) {
+          setUser(currentUser);
+          if (currentUser.role === 'student' && currentUser.preferred_lang) {
+            setLang(currentUser.preferred_lang);
           }
         }
-
-        const studentSession = await getStudentSession(fbUser);
-        if (studentSession) {
-          setUser(studentSession);
-          if (studentSession.preferred_lang) {
-            setLang(studentSession.preferred_lang);
-          }
-          setAuthReady(true);
-          return;
-        }
-
-        const adminFallback = await resolveAdminSession(fbUser);
-        if (adminFallback) {
-          await ensureAdminSeedDefaults();
-          setUser(adminFallback);
-          setAuthReady(true);
-          return;
-        }
-
-        // Signed in with Google but hasn't finished 1-time student academic setup yet
-        setUser(null);
-      } catch (err) {
-        console.error('Auth resolution error:', err);
       } finally {
-        setAuthReady(true);
+        if (active) {
+          setCatalogReady(true);
+          setAuthReady(true);
+        }
       }
-    });
-    return () => unsubscribe();
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const loadStudentDashboard = useCallback(async () => {
     if (!user || user.role !== 'student') return;
     try {
-      const res = await fetchStudentDashboard(user.uid, events);
+      const res = await fetchStudentDashboard();
       setRegistrations(res.registrations);
       setWaitingList(res.waitingList);
       setNotifications(res.notifications);
@@ -184,7 +140,7 @@ export default function App() {
     } catch (err) {
       showToast('error', formatReadableError(err));
     }
-  }, [user, events, showToast]);
+  }, [user, showToast]);
 
   useEffect(() => {
     if (authReady && user?.role === 'student') {
@@ -200,7 +156,7 @@ export default function App() {
       // Ignore storage access errors
     }
     if (user?.role === 'student') {
-      void updateStudentLanguage(user.uid, newLang).catch(() => {});
+      void updateUserLanguage(newLang).catch(() => {});
     }
   };
 
@@ -224,7 +180,7 @@ export default function App() {
         setLang(authedUser.preferred_lang);
       }
       try {
-        const res = await fetchStudentDashboard(authedUser.uid, events);
+        const res = await fetchStudentDashboard();
         setRegistrations(res.registrations);
         setWaitingList(res.waitingList);
         setNotifications(res.notifications);
@@ -240,7 +196,7 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    await signOut(auth).catch(() => {});
+    await logoutSession().catch(() => {});
     setUser(null);
     setRegistrations([]);
     setWaitingList([]);
@@ -250,7 +206,7 @@ export default function App() {
   };
 
   const handleAccountErased = async () => {
-    await signOut(auth).catch(() => {});
+    await logoutSession().catch(() => {});
     setUser(null);
     setRegistrations([]);
     setWaitingList([]);
@@ -258,12 +214,12 @@ export default function App() {
     setCertificates([]);
     await loadPublicData().catch(() => {});
     setView('home');
-    showToast('success', 'Your profile and stored login information have been erased.');
+    showToast('success', 'Your account and stored data have been permanently erased.');
   };
 
   const handleSelectRegister = (ev: CampusEvent) => {
     if (!user) {
-      showToast('error', 'Please log in with your student account to register.');
+      showToast('error', 'Please log in with your student USN and password to register.');
       setView('login');
       return;
     }
@@ -281,9 +237,9 @@ export default function App() {
       return;
     }
     try {
-      const res = await joinWaitingList(ev, user);
+      const res = await joinWaitingList(ev.id);
       showToast('success', `Added to waiting list at position #${res.position}.`);
-      await loadStudentDashboard();
+      await Promise.all([loadPublicData(), loadStudentDashboard()]);
     } catch (err) {
       showToast('error', formatReadableError(err));
     }
@@ -291,9 +247,9 @@ export default function App() {
 
   const handleCancelRegistration = async (reg: StudentRegistration) => {
     try {
-      await cancelRegistration(reg);
+      await cancelRegistration(reg.id);
       showToast('success', 'Registration cancelled and seat released.');
-      await loadStudentDashboard();
+      await Promise.all([loadPublicData(), loadStudentDashboard()]);
     } catch (err) {
       showToast('error', formatReadableError(err));
       throw err;
@@ -311,7 +267,7 @@ export default function App() {
   );
 
   const unreadNotifications = useMemo(
-    () => notifications.filter((n) => !n.is_read && n.student_uid !== null).length,
+    () => notifications.filter((n) => !n.is_read && n.student_id !== null).length,
     [notifications]
   );
 
@@ -401,10 +357,11 @@ export default function App() {
                 mode={view}
                 lang={lang}
                 logoUrl={settings.college_logo_data_url}
-                firebaseUser={firebaseUser}
+                hasClaimedAdmin={hasClaimedAdmin}
                 onChangeLang={handleLanguageChange}
                 onNavigate={handleNavigate}
                 onAuthenticated={handleAuthenticated}
+                onAdminClaimed={() => setHasClaimedAdmin(true)}
               />
             )}
 
@@ -421,7 +378,9 @@ export default function App() {
                 logoUrl={settings.college_logo_data_url}
                 onNavigate={handleNavigate}
                 onOpenTicket={(reg) => setViewingTicket(reg)}
-                onRefreshDashboard={loadStudentDashboard}
+                onRefreshDashboard={async () => {
+                  await Promise.all([loadPublicData(), loadStudentDashboard()]);
+                }}
                 onProfileUpdated={(updated) => setUser(updated)}
                 onOpenFeedback={(ev) => setFeedbackEvent(ev)}
                 onAccountErased={handleAccountErased}
@@ -453,7 +412,9 @@ export default function App() {
           student={user}
           lang={lang}
           onClose={() => setRegisteringEvent(null)}
-          onSuccess={loadStudentDashboard}
+          onSuccess={async () => {
+            await Promise.all([loadPublicData(), loadStudentDashboard()]);
+          }}
           onOpenTicket={(reg) => setViewingTicket(reg)}
           onGoHome={() => handleNavigate('home')}
           onCancelRegistration={handleCancelRegistration}

@@ -1,32 +1,16 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import type { Request, Response, NextFunction } from 'express';
 
-function resolveSessionSecret(): string {
-  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16) {
-    return process.env.SESSION_SECRET;
-  }
-  const dataDir = path.resolve(process.cwd(), 'data');
-  if (!fs.existsSync(dataDir)) {
-    fs.mkdirSync(dataDir, { recursive: true });
-  }
-  const secretFile = path.join(dataDir, '.session_secret');
-  try {
-    if (fs.existsSync(secretFile)) {
-      const existing = fs.readFileSync(secretFile, 'utf8').trim();
-      if (existing.length >= 32) return existing;
-    }
-    const generated = crypto.randomBytes(32).toString('hex');
-    fs.writeFileSync(secretFile, generated, { encoding: 'utf8', mode: 0o600 });
-    return generated;
-  } catch {
-    return crypto.randomBytes(32).toString('hex');
-  }
-}
+const SESSION_SECRET: string =
+  process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
+    ? process.env.SESSION_SECRET
+    : crypto.randomBytes(32).toString('hex');
 
-const SESSION_SECRET = resolveSessionSecret();
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
+
+export function getSigningSecret(): string {
+  return SESSION_SECRET;
+}
 
 export interface SessionPayload {
   id: number;
@@ -72,16 +56,6 @@ export function signSessionToken(payload: Omit<SessionPayload, 'exp'>): string {
   const encoded = Buffer.from(JSON.stringify(full), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
   return `${encoded}.${sig}`;
-}
-
-export function signBackupPayload(payloadJson: string): string {
-  return crypto.createHmac('sha256', SESSION_SECRET).update(`backup:${payloadJson}`).digest('base64url');
-}
-
-export function verifyBackupSignature(payloadJson: string, sig: string): boolean {
-  if (!payloadJson || !sig) return false;
-  const expected = signBackupPayload(payloadJson);
-  return safeEqualStrings(sig, expected);
 }
 
 export function verifySessionToken(token: string): SessionPayload | null {

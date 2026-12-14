@@ -20,8 +20,8 @@ interface HomePageProps {
   events: CampusEvent[];
   announcements: Announcement[];
   user: UserSession | null;
-  registeredEventIds: Set<string>;
-  waitlistedEventIds: Set<string>;
+  registeredEventIds: Set<number>;
+  waitlistedEventIds: Set<number>;
   onNavigate: (view: AppView) => void;
   onSelectRegister: (ev: CampusEvent) => void;
   onJoinWaitlist: (ev: CampusEvent) => void;

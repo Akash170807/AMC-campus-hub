@@ -30,8 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import { getDict, pickLocalized, type LanguageCode } from '../i18n/index.ts';
-import { createVenue, deleteVenue, updateVenue } from '../lib/campusFirestore.ts';
-import { formatReadableError } from '../lib/firebase.ts';
+import { createVenue, deleteVenue, formatReadableError, updateVenue } from '../lib/api.ts';
 import type { AppView, CampusEvent, StudentRegistration, UserSession, Venue } from '../types.ts';
 
 interface CampusMapPageProps {
@@ -58,7 +57,7 @@ type CampusViewTab = 'googleMap' | 'tour3d';
 type GoogleMapStyle = 'hybrid' | 'roadmap';
 
 interface VenueEditForm {
-  id: string | null;
+  id: number | null;
   name_en: string;
   name_kn: string;
   name_hi: string;
@@ -485,7 +484,7 @@ export const CampusMapPage: React.FC<CampusMapPageProps> = ({
     setStatusMsg('');
     setErrorMsg('');
     try {
-      await deleteVenue(editForm.id, events);
+      await deleteVenue(editForm.id);
       setStatusMsg('Venue removed permanently.');
       setCreatingNew(false);
       setEditForm(emptyVenueForm());

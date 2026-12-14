@@ -1,8 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { CheckCircle2, Home, Plus, QrCode, Trash2, X, XCircle } from 'lucide-react';
-import { registerForEvent } from '../lib/campusFirestore.ts';
-import { formatReadableError } from '../lib/firebase.ts';
+import { formatReadableError, registerForEvent } from '../lib/api.ts';
 import { getDict, pickLocalized, type LanguageCode } from '../i18n/index.ts';
 import type { CampusEvent, StudentRegistration, UserSession } from '../types.ts';
 
@@ -80,8 +79,7 @@ export const RegistrationModal: React.FC<RegistrationModalProps> = ({
     setSubmitting(true);
     try {
       const fullReg = await registerForEvent(
-        event,
-        student,
+        event.id,
         event.is_team_event ? { team_name: teamName, members } : undefined
       );
       setCreatedReg(fullReg);

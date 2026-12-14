@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { Star, X } from 'lucide-react';
-import { submitEventFeedback } from '../lib/campusFirestore.ts';
-import { formatReadableError } from '../lib/firebase.ts';
+import { formatReadableError, submitEventFeedback } from '../lib/api.ts';
 import { getDict, pickLocalized, type LanguageCode } from '../i18n/index.ts';
 import type { CampusEvent, UserSession } from '../types.ts';
 
@@ -29,7 +28,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({ event, student, la
     setError('');
     setLoading(true);
     try {
-      await submitEventFeedback(event, student, {
+      await submitEventFeedback(event.id, {
         rating,
         overall_experience: experience,
         comments,
