@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
+import heroCampusImage from '../assets/images/hero_amc_campus_hub_1796919543178.jpg';
 import { EventCard } from '../components/EventCard.tsx';
 import { getDict, pickLocalized, type LanguageCode } from '../i18n/index.ts';
 import type { Announcement, AppView, CampusEvent, UserSession } from '../types.ts';
@@ -75,7 +76,7 @@ export const HomePage: React.FC<HomePageProps> = ({
       <section className="relative bg-[#0B1D3A] text-white overflow-hidden">
         <div className="absolute inset-0">
           <img
-            src="/src/assets/images/hero_amc_campus_hub_1796919543178.jpg"
+            src={heroCampusImage}
             alt="AMC Engineering College Bengaluru Campus Auditorium"
             referrerPolicy="no-referrer"
             className="w-full h-full object-cover opacity-40"
