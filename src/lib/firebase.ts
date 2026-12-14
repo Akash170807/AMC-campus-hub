@@ -8,6 +8,8 @@ const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.addScope('email');
+googleProvider.addScope('profile');
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'akash.sahoo0017@gmail.com';
@@ -64,7 +66,49 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+function extractAuthErrorCode(err: unknown): string {
+  if (err && typeof err === 'object' && 'code' in err && typeof (err as { code: unknown }).code === 'string') {
+    return (err as { code: string }).code;
+  }
+  if (err instanceof Error) {
+    const match = err.message.match(/\((auth\/[a-z0-9-]+)\)/i);
+    if (match) return match[1].toLowerCase();
+  }
+  return '';
+}
+
 export function formatReadableError(err: unknown, fallback = 'Operation failed. Please try again.'): string {
+  const authCode = extractAuthErrorCode(err);
+  if (authCode) {
+    const currentHost =
+      typeof window !== 'undefined' && window.location?.hostname
+        ? window.location.hostname
+        : 'this website domain';
+
+    switch (authCode) {
+      case 'auth/unauthorized-domain':
+        return `Google Sign-In is not yet authorized for "${currentHost}". Please ask the portal administrator to add "${currentHost}" in Firebase Console under Authentication → Settings → Authorized domains.`;
+      case 'auth/popup-closed-by-user':
+        return 'Google sign-in was cancelled before completing. Please click Continue with Google and choose your account.';
+      case 'auth/cancelled-popup-request':
+        return 'A Google sign-in window is already open. Please finish or close it and try again.';
+      case 'auth/popup-blocked':
+        return 'Your browser blocked the Google sign-in popup. Please allow popups for this site and try again.';
+      case 'auth/operation-not-allowed':
+        return 'Google Sign-In is not enabled for this portal. Please enable the Google provider in Firebase Console.';
+      case 'auth/network-request-failed':
+        return 'Unable to reach Google Sign-In due to a network issue. Please check your internet connection and try again.';
+      case 'auth/user-disabled':
+        return 'This Google account has been disabled. Please contact the campus administrator.';
+      case 'auth/too-many-requests':
+        return 'Too many sign-in attempts right now. Please wait a moment and try again.';
+      case 'auth/account-exists-with-different-credential':
+        return 'An account with this email already exists using a different sign-in method.';
+      default:
+        return 'Unable to complete Google Sign-In right now. Please try again.';
+    }
+  }
+
   if (!(err instanceof Error)) return fallback;
   const msg = err.message || '';
   if (msg.startsWith('{') && msg.includes('"operationType"')) {
