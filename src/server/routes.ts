@@ -86,6 +86,10 @@ function getTodayIsoDate(): string {
 export function registerApiRoutes(app: Express): void {
   app.use('/api', verifyCsrfForCookieMutations);
 
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true, service: 'amc-campus-hub' });
+  });
+
   // ==========================================
   // PUBLIC BOOTSTRAP & VERIFICATION
   // ==========================================

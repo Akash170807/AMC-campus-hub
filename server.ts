@@ -1,7 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
-import { createServer as createViteServer } from 'vite';
 import { initDatabase } from './src/server/db.ts';
 import { corsMiddleware } from './src/server/auth.ts';
 import { registerApiRoutes } from './src/server/routes.ts';
@@ -24,6 +23,7 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

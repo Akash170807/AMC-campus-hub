@@ -42,6 +42,18 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${inMemoryAuthToken}`);
   }
 
+  if (
+    !API_BASE &&
+    !url.startsWith('http://') &&
+    !url.startsWith('https://') &&
+    typeof window !== 'undefined' &&
+    window.location.hostname.endsWith('github.io')
+  ) {
+    throw new Error(
+      'Backend API URL is not configured for GitHub Pages. Set VITE_API_BASE_URL in GitHub Repository Variables to your deployed Node.js backend URL and redeploy Pages.'
+    );
+  }
+
   const targetUrl = url.startsWith('http://') || url.startsWith('https://') ? url : `${API_BASE}${url}`;
   const res = await fetch(targetUrl, {
     ...options,

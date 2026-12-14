@@ -215,8 +215,10 @@ export function extractSession(req: Request): SessionPayload | null {
   return null;
 }
 
+const DEFAULT_ALLOWED_ORIGINS = ['https://akash170807.github.io'];
+
 export function getAllowedOrigins(): Set<string> {
-  const allowed = new Set<string>();
+  const allowed = new Set<string>(DEFAULT_ALLOWED_ORIGINS);
   const rawList = [
     process.env.ALLOWED_ORIGINS || '',
     process.env.FRONTEND_URL || '',
