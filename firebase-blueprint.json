@@ -1,0 +1,301 @@
+{
+  "entities": {
+    "SiteSettings": {
+      "title": "SiteSettings",
+      "description": "Global campus branding, logo, map overlay, and waitlist claim configuration.",
+      "type": "object",
+      "properties": {
+        "college_name": { "type": "string", "description": "Institution display name" },
+        "college_website": { "type": "string", "description": "Official college website URL" },
+        "waitlist_claim_hours": { "type": "number", "description": "Hours allowed to claim a waitlist seat offer" },
+        "college_logo_data_url": { "type": "string", "description": "Compressed college logo data URL" },
+        "campus_map_image_data_url": { "type": "string", "description": "Compressed custom campus map image data URL" },
+        "updated_at": { "type": "string", "format": "date-time", "description": "Server timestamp of last update" }
+      },
+      "required": ["college_name", "waitlist_claim_hours", "updated_at"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized campus administrator record keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "full_name": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "role": { "type": "string", "enum": ["super_admin", "coordinator"] },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "full_name", "email", "role", "created_at"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Student academic profile keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "full_name": { "type": "string" },
+        "usn": { "type": "string" },
+        "department": { "type": "string" },
+        "year": { "type": "number" },
+        "section": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "preferred_lang": { "type": "string", "enum": ["en", "kn", "hi"] },
+        "is_active": { "type": "boolean" },
+        "password_reset_requested": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "full_name", "usn", "department", "year", "section", "email", "preferred_lang", "is_active", "created_at", "updated_at"]
+    },
+    "EventCategory": {
+      "title": "EventCategory",
+      "description": "Multilingual campus event category.",
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string" },
+        "name_en": { "type": "string" },
+        "name_kn": { "type": "string" },
+        "name_hi": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["slug", "name_en", "name_kn", "name_hi", "created_at"]
+    },
+    "Venue": {
+      "title": "Venue",
+      "description": "Campus venue with schematic and GPS coordinates.",
+      "type": "object",
+      "properties": {
+        "name_en": { "type": "string" },
+        "name_kn": { "type": "string" },
+        "name_hi": { "type": "string" },
+        "building_name": { "type": "string" },
+        "floor_number": { "type": "string" },
+        "room_number": { "type": "string" },
+        "venue_type": { "type": "string" },
+        "capacity": { "type": "number" },
+        "map_x": { "type": "number" },
+        "map_y": { "type": "number" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "notes": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name_en", "name_kn", "name_hi", "building_name", "floor_number", "room_number", "venue_type", "capacity", "map_x", "map_y", "lat", "lng", "notes", "created_at", "updated_at"]
+    },
+    "CampusEvent": {
+      "title": "CampusEvent",
+      "description": "Campus event listing with multilingual copy, venue reference, and seat tracking.",
+      "type": "object",
+      "properties": {
+        "category_id": { "type": "string" },
+        "venue_id": { "type": "string" },
+        "title_en": { "type": "string" },
+        "title_kn": { "type": "string" },
+        "title_hi": { "type": "string" },
+        "description_en": { "type": "string" },
+        "description_kn": { "type": "string" },
+        "description_hi": { "type": "string" },
+        "event_date": { "type": "string" },
+        "start_time": { "type": "string" },
+        "end_time": { "type": "string" },
+        "registration_deadline": { "type": "string" },
+        "department": { "type": "string" },
+        "max_seats": { "type": "number" },
+        "registered_count": { "type": "number" },
+        "is_team_event": { "type": "boolean" },
+        "min_team_size": { "type": "number" },
+        "max_team_size": { "type": "number" },
+        "is_featured": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["upcoming", "completed", "cancelled"] },
+        "image_url": { "type": "string" },
+        "visual_theme": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["category_id", "venue_id", "title_en", "title_kn", "title_hi", "description_en", "description_kn", "description_hi", "event_date", "start_time", "end_time", "registration_deadline", "department", "max_seats", "registered_count", "is_team_event", "min_team_size", "max_team_size", "is_featured", "status", "visual_theme", "created_at", "updated_at"]
+    },
+    "Announcement": {
+      "title": "Announcement",
+      "description": "Campus-wide announcement.",
+      "type": "object",
+      "properties": {
+        "title_en": { "type": "string" },
+        "title_kn": { "type": "string" },
+        "title_hi": { "type": "string" },
+        "body_en": { "type": "string" },
+        "body_kn": { "type": "string" },
+        "body_hi": { "type": "string" },
+        "is_pinned": { "type": "boolean" },
+        "published_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title_en", "title_kn", "title_hi", "body_en", "body_kn", "body_hi", "is_pinned", "published_at"]
+    },
+    "Registration": {
+      "title": "Registration",
+      "description": "Student registration and QR entry pass for an event.",
+      "type": "object",
+      "properties": {
+        "registration_code": { "type": "string" },
+        "event_id": { "type": "string" },
+        "student_uid": { "type": "string" },
+        "student_name": { "type": "string" },
+        "student_usn": { "type": "string" },
+        "student_department": { "type": "string" },
+        "team_name": { "type": "string" },
+        "team_members": { "type": "array" },
+        "qr_payload": { "type": "string" },
+        "status": { "type": "string", "enum": ["confirmed", "cancelled"] },
+        "attendance_marked_at": { "type": "string" },
+        "certificate_code": { "type": "string" },
+        "certificate_issued_at": { "type": "string" },
+        "registered_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["registration_code", "event_id", "student_uid", "student_name", "student_usn", "student_department", "qr_payload", "status", "registered_at"]
+    },
+    "WaitingListEntry": {
+      "title": "WaitingListEntry",
+      "description": "Student waiting list record for a full event.",
+      "type": "object",
+      "properties": {
+        "event_id": { "type": "string" },
+        "student_uid": { "type": "string" },
+        "student_name": { "type": "string" },
+        "student_usn": { "type": "string" },
+        "position": { "type": "number" },
+        "status": { "type": "string", "enum": ["waiting", "offered", "confirmed", "expired", "cancelled"] },
+        "offer_expires_at": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["event_id", "student_uid", "student_name", "student_usn", "position", "status", "created_at"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Verified event attendance scan log.",
+      "type": "object",
+      "properties": {
+        "registration_id": { "type": "string" },
+        "registration_code": { "type": "string" },
+        "event_id": { "type": "string" },
+        "event_title": { "type": "string" },
+        "student_uid": { "type": "string" },
+        "student_name": { "type": "string" },
+        "usn": { "type": "string" },
+        "department": { "type": "string" },
+        "marked_by_uid": { "type": "string" },
+        "marked_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["registration_id", "registration_code", "event_id", "event_title", "student_uid", "student_name", "usn", "department", "marked_by_uid", "marked_at"]
+    },
+    "Certificate": {
+      "title": "Certificate",
+      "description": "Verified participation certificate keyed by certificate_code for direct verification.",
+      "type": "object",
+      "properties": {
+        "certificate_code": { "type": "string" },
+        "registration_id": { "type": "string" },
+        "event_id": { "type": "string" },
+        "student_uid": { "type": "string" },
+        "title_en": { "type": "string" },
+        "title_kn": { "type": "string" },
+        "title_hi": { "type": "string" },
+        "event_date": { "type": "string" },
+        "student_name": { "type": "string" },
+        "usn": { "type": "string" },
+        "department": { "type": "string" },
+        "issued_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["certificate_code", "registration_id", "event_id", "student_uid", "title_en", "title_kn", "title_hi", "event_date", "student_name", "usn", "department", "issued_at"]
+    },
+    "Feedback": {
+      "title": "Feedback",
+      "description": "Post-event student feedback.",
+      "type": "object",
+      "properties": {
+        "event_id": { "type": "string" },
+        "event_title": { "type": "string" },
+        "student_uid": { "type": "string" },
+        "student_name": { "type": "string" },
+        "usn": { "type": "string" },
+        "rating": { "type": "number" },
+        "overall_experience": { "type": "string" },
+        "comments": { "type": "string" },
+        "suggestions": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["event_id", "event_title", "student_uid", "student_name", "usn", "rating", "overall_experience", "comments", "suggestions", "created_at"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Student-targeted or campus-wide notification.",
+      "type": "object",
+      "properties": {
+        "student_uid": { "type": ["string", "null"] },
+        "title_en": { "type": "string" },
+        "title_kn": { "type": "string" },
+        "title_hi": { "type": "string" },
+        "message_en": { "type": "string" },
+        "message_kn": { "type": "string" },
+        "message_hi": { "type": "string" },
+        "notif_type": { "type": "string" },
+        "is_read": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title_en", "title_kn", "title_hi", "message_en", "message_kn", "message_hi", "notif_type", "is_read", "created_at"]
+    }
+  },
+  "firestore": {
+    "/site_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SiteSettings" },
+      "description": "Global site settings document (campus)."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Authorized admin records."
+    },
+    "/users/{userUid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private student academic profiles."
+    },
+    "/event_categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/EventCategory" },
+      "description": "Public campus event categories."
+    },
+    "/venues/{venueId}": {
+      "schema": { "$ref": "#/entities/Venue" },
+      "description": "Public campus venues and map pin coordinates."
+    },
+    "/events/{eventId}": {
+      "schema": { "$ref": "#/entities/CampusEvent" },
+      "description": "Public campus events."
+    },
+    "/announcements/{announcementId}": {
+      "schema": { "$ref": "#/entities/Announcement" },
+      "description": "Public campus announcements."
+    },
+    "/registrations/{registrationId}": {
+      "schema": { "$ref": "#/entities/Registration" },
+      "description": "Event registrations owned by students and managed by admins."
+    },
+    "/waiting_list/{waitingId}": {
+      "schema": { "$ref": "#/entities/WaitingListEntry" },
+      "description": "Event waiting list entries."
+    },
+    "/attendance/{attendanceId}": {
+      "schema": { "$ref": "#/entities/AttendanceRecord" },
+      "description": "Verified attendance records."
+    },
+    "/certificates/{certificateId}": {
+      "schema": { "$ref": "#/entities/Certificate" },
+      "description": "Issued certificates keyed by certificate_code."
+    },
+    "/feedback/{feedbackId}": {
+      "schema": { "$ref": "#/entities/Feedback" },
+      "description": "Event feedback entries."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Student and campus notifications."
+    }
+  }
+}

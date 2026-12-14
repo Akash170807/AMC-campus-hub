@@ -1,0 +1,6 @@
+{
+  "name": "AMC Campus Hub",
+  "description": "Multilingual college event registration, QR ticketing, attendance, and certificate management platform for AMC Engineering College, Bengaluru.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
