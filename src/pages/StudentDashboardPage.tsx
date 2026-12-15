@@ -1,13 +1,7 @@
 import React, { useState } from 'react';
-import { Award, Bell, Calendar, Check, Download, MapPin, QrCode, Save, Ticket, Trash2, User } from 'lucide-react';
-import {
-  cancelRegistration,
-  confirmWaitlistSeat,
-  eraseOwnAccount,
-  formatReadableError,
-  markNotificationsRead,
-  updateStudentProfile,
-} from '../lib/api.ts';
+import { Award, Bell, Calendar, Check, Download, MapPin, QrCode, Ticket, Trash2, User } from 'lucide-react';
+import { removeSavedStudentAccount } from '../lib/accountVault.ts';
+import { apiFetch } from '../lib/api.ts';
 import { downloadCertificatePdf } from '../lib/pdfCertificate.ts';
 import { getDict, LANGUAGES, pickLocalized, type LanguageCode } from '../i18n/index.ts';
 import type {
@@ -33,7 +27,6 @@ interface StudentDashboardPageProps {
   onNavigate: (v: AppView) => void;
   onOpenTicket: (reg: StudentRegistration) => void;
   onRefreshDashboard: () => Promise<void>;
-  onProfileUpdated: (updated: UserSession) => void;
   onOpenFeedback: (ev: CampusEvent) => void;
   onAccountErased: () => Promise<void>;
 }
@@ -53,7 +46,6 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
   onNavigate,
   onOpenTicket,
   onRefreshDashboard,
-  onProfileUpdated,
   onOpenFeedback,
   onAccountErased,
 }) => {
@@ -65,42 +57,34 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
   const [eraseError, setEraseError] = useState('');
   const [erasing, setErasing] = useState(false);
 
-  // Editable profile fields
-  const [editName, setEditName] = useState(student.full_name);
-  const [editUsn, setEditUsn] = useState(student.usn || '');
-  const [editDept, setEditDept] = useState(student.department || 'CSE');
-  const [editYear, setEditYear] = useState(student.year || 1);
-  const [editSection, setEditSection] = useState(student.section || 'A');
-  const [savingProfile, setSavingProfile] = useState(false);
-
   const confirmedRegs = registrations.filter((r) => r.status === 'confirmed');
   const upcomingConfirmed = confirmedRegs.filter((r) => r.event_status === 'upcoming');
-  const unreadCount = notifications.filter((n) => !n.is_read && n.student_id !== null).length;
+  const unreadCount = notifications.filter((n) => n.is_read === 0 && n.student_id !== null).length;
 
-  const handleCancel = async (reg: StudentRegistration) => {
+  const handleCancel = async (regId: number) => {
     setActionMsg('');
     try {
-      await cancelRegistration(reg.id);
+      await apiFetch(`/api/student/registrations/${regId}`, { method: 'DELETE' });
       setActionMsg('Registration cancelled and seat released.');
       await onRefreshDashboard();
     } catch (err) {
-      setActionMsg(formatReadableError(err, t.common.errorGeneric));
+      setActionMsg(err instanceof Error ? err.message : t.common.errorGeneric);
     }
   };
 
-  const handleConfirmWaitlist = async (waitItem: WaitingListItem) => {
+  const handleConfirmWaitlist = async (waitId: number) => {
     setActionMsg('');
     try {
-      await confirmWaitlistSeat(waitItem.id);
+      await apiFetch(`/api/student/waitlist/${waitId}/confirm`, { method: 'POST' });
       setActionMsg('Seat confirmed from waiting list!');
       await onRefreshDashboard();
     } catch (err) {
-      setActionMsg(formatReadableError(err, t.common.errorGeneric));
+      setActionMsg(err instanceof Error ? err.message : t.common.errorGeneric);
     }
   };
 
   const handleMarkAllRead = async () => {
-    await markNotificationsRead();
+    await apiFetch('/api/student/notifications/read', { method: 'POST', body: JSON.stringify({}) });
     await onRefreshDashboard();
   };
 
@@ -257,7 +241,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
                     {w.status === 'offered' ? (
                       <button
                         type="button"
-                        onClick={() => handleConfirmWaitlist(w)}
+                        onClick={() => handleConfirmWaitlist(w.id)}
                         className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#0B1D3A] text-white"
                       >
                         {t.student.confirmWaitlistSeat}
@@ -350,7 +334,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
                       {reg.event_status === 'upcoming' && !reg.attendance_marked_at && (
                         <button
                           type="button"
-                          onClick={() => handleCancel(reg)}
+                          onClick={() => handleCancel(reg.id)}
                           className="ml-auto px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 rounded-lg"
                         >
                           {t.student.cancelRegistration}
@@ -428,7 +412,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
           ) : (
             <div className="divide-y divide-slate-100">
               {notifications.map((n) => (
-                <div key={n.id} className={`py-3.5 ${!n.is_read && n.student_id !== null ? 'bg-amber-50/40 px-3 rounded-lg' : ''}`}>
+                <div key={n.id} className={`py-3.5 ${n.is_read === 0 && n.student_id !== null ? 'bg-amber-50/40 px-3 rounded-lg' : ''}`}>
                   <div className="flex items-center justify-between gap-2">
                     <p className="font-semibold text-sm text-[#0B1D3A]">
                       {pickLocalized(lang, n.title_en, n.title_kn, n.title_hi)}
@@ -447,121 +431,43 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
 
       {/* MY PROFILE */}
       {tab === 'profile' && (
-        <div className="bg-white border border-slate-200 rounded-xl p-6 max-w-xl space-y-5">
+        <div className="bg-white border border-slate-200 rounded-xl p-6 max-w-xl space-y-4">
           <div className="flex items-center gap-3 pb-3 border-b border-slate-100">
             <User className="w-6 h-6 text-[#0B1D3A]" />
             <h2 className="font-display text-lg font-bold text-[#0B1D3A]">{t.student.myProfile}</h2>
           </div>
-
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              setSavingProfile(true);
-              setActionMsg('');
-              try {
-                const updated = await updateStudentProfile({
-                  full_name: editName,
-                  usn: editUsn,
-                  department: editDept,
-                  year: editYear,
-                  section: editSection,
-                  preferred_lang: lang,
-                });
-                onProfileUpdated(updated);
-                setActionMsg('Your student profile has been saved.');
-              } catch (err) {
-                setActionMsg(formatReadableError(err, 'Unable to update profile.'));
-              } finally {
-                setSavingProfile(false);
-              }
-            }}
-            className="space-y-4 text-sm"
-          >
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">{t.auth.fullName}</label>
-                <input
-                  type="text"
-                  required
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                  className="w-full h-9 px-3 text-sm border border-slate-300 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">{t.auth.usn}</label>
-                <input
-                  type="text"
-                  required
-                  value={editUsn}
-                  onChange={(e) => setEditUsn(e.target.value.toUpperCase())}
-                  className="w-full h-9 px-3 text-sm font-mono border border-slate-300 rounded-lg"
-                />
-              </div>
-            </div>
-            <div className="grid grid-cols-3 gap-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">{t.auth.department}</label>
-                <select
-                  value={editDept}
-                  onChange={(e) => setEditDept(e.target.value)}
-                  className="w-full h-9 px-2.5 text-sm border border-slate-300 rounded-lg bg-white"
-                >
-                  {['CSE', 'ISE', 'AI & ML', 'ECE', 'EEE', 'ME', 'Civil'].map((d) => (
-                    <option key={d} value={d}>
-                      {d}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">{t.auth.year}</label>
-                <select
-                  value={editYear}
-                  onChange={(e) => setEditYear(Number(e.target.value))}
-                  className="w-full h-9 px-2.5 text-sm border border-slate-300 rounded-lg bg-white"
-                >
-                  {[1, 2, 3, 4].map((y) => (
-                    <option key={y} value={y}>
-                      {y}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">{t.auth.section}</label>
-                <select
-                  value={editSection}
-                  onChange={(e) => setEditSection(e.target.value)}
-                  className="w-full h-9 px-2.5 text-sm border border-slate-300 rounded-lg bg-white"
-                >
-                  {['A', 'B', 'C', 'D'].map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </div>
+          <div className="grid grid-cols-2 gap-4 text-sm">
+            <div>
+              <p className="text-xs text-slate-500">{t.auth.fullName}</p>
+              <p className="font-semibold text-[#0B1D3A]">{student.full_name}</p>
             </div>
             <div>
+              <p className="text-xs text-slate-500">{t.auth.usn}</p>
+              <p className="font-mono font-semibold text-[#0B1D3A]">{student.usn}</p>
+            </div>
+            <div>
+              <p className="text-xs text-slate-500">{t.auth.department}</p>
+              <p className="font-semibold text-[#0B1D3A]">{student.department}</p>
+            </div>
+            <div>
+              <p className="text-xs text-slate-500">
+                {t.auth.year} / {t.auth.section}
+              </p>
+              <p className="font-semibold text-[#0B1D3A]">
+                Year {student.year} · Section {student.section}
+              </p>
+            </div>
+            <div className="col-span-2">
               <p className="text-xs text-slate-500">{t.auth.email}</p>
               <p className="font-semibold text-[#0B1D3A]">{student.email}</p>
             </div>
-            <button
-              type="submit"
-              disabled={savingProfile}
-              className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#0B1D3A] text-white hover:bg-[#162E54] inline-flex items-center gap-1.5"
-            >
-              <Save className="w-3.5 h-3.5" />
-              {savingProfile ? t.common.loading : 'Save Profile Changes'}
-            </button>
-          </form>
+          </div>
 
           <div className="pt-4 mt-2 border-t border-slate-200 space-y-3">
             <div>
-              <p className="text-xs font-bold text-[#0B1D3A]">Stored Profile Persistence</p>
+              <p className="text-xs font-bold text-[#0B1D3A]">Stored Login &amp; Account Persistence</p>
               <p className="text-xs text-slate-500 mt-0.5">
-                Your academic details remain saved across all devices and logouts until you explicitly erase them.
+                Your profile stays saved across logouts and sessions until you explicitly erase it.
               </p>
             </div>
             {!confirmErase ? (
@@ -574,38 +480,46 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
                 className="px-3.5 py-2 text-xs font-semibold rounded-lg border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 inline-flex items-center gap-1.5"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                Erase My Stored Profile &amp; Sign Out
+                Erase My Account &amp; Saved Login
               </button>
             ) : (
-              <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 space-y-2.5">
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setEraseError('');
+                  setErasing(true);
+                  try {
+                    await apiFetch('/api/auth/account', {
+                      method: 'DELETE',
+                      body: JSON.stringify({ password: erasePassword }),
+                    });
+                    removeSavedStudentAccount(student.email);
+                    await onAccountErased();
+                  } catch (err) {
+                    setEraseError(err instanceof Error ? err.message : 'Unable to erase account.');
+                  } finally {
+                    setErasing(false);
+                  }
+                }}
+                className="p-3.5 rounded-lg bg-red-50 border border-red-200 space-y-2.5"
+              >
                 <p className="text-xs font-semibold text-red-800">
-                  Enter your current password to permanently erase your student profile and registrations:
+                  Confirm your password to permanently erase your student account and saved login details.
                 </p>
+                {eraseError && <p className="text-xs text-red-700">{eraseError}</p>}
                 <input
                   type="password"
+                  required
                   value={erasePassword}
                   onChange={(e) => setErasePassword(e.target.value)}
-                  placeholder="Current password"
-                  className="w-full h-9 px-3 text-xs border border-red-200 rounded-md bg-white"
+                  placeholder="Enter your current password"
+                  className="w-full h-9 px-3 text-xs border border-red-300 rounded-md bg-white"
                 />
-                {eraseError && <p className="text-xs text-red-700">{eraseError}</p>}
                 <div className="flex items-center gap-2">
                   <button
-                    type="button"
-                    disabled={erasing || !erasePassword}
-                    onClick={async () => {
-                      setEraseError('');
-                      setErasing(true);
-                      try {
-                        await eraseOwnAccount(erasePassword);
-                        await onAccountErased();
-                      } catch (err) {
-                        setEraseError(formatReadableError(err, 'Unable to erase profile.'));
-                      } finally {
-                        setErasing(false);
-                      }
-                    }}
-                    className="px-3 py-1.5 text-xs font-semibold rounded-md bg-red-600 text-white hover:bg-red-700 disabled:opacity-50"
+                    type="submit"
+                    disabled={erasing}
+                    className="px-3 py-1.5 text-xs font-semibold rounded-md bg-red-600 text-white hover:bg-red-700"
                   >
                     {erasing ? t.common.loading : 'Confirm Erase'}
                   </button>
@@ -621,7 +535,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({
                     Cancel
                   </button>
                 </div>
-              </div>
+              </form>
             )}
           </div>
         </div>

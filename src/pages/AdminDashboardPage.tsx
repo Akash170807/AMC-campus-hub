@@ -9,6 +9,8 @@ import {
   CheckCircle2,
   ClipboardList,
   Edit3,
+  Eye,
+  EyeOff,
   LayoutDashboard,
   MapPin,
   MessageSquare,
@@ -21,45 +23,18 @@ import {
 } from 'lucide-react';
 import { AdminAnalyticsCharts } from '../components/AdminAnalyticsCharts.tsx';
 import { BrandMark } from '../components/BrandMark.tsx';
-import {
-  broadcastNotification,
-  compressImageFile,
-  createAnnouncement,
-  createCategory,
-  createEvent,
-  createVenue,
-  deleteAnnouncement,
-  deleteEvent,
-  deleteVenue,
-  eraseOwnAccount,
-  fetchAdminOverviewData,
-  formatReadableError,
-  generateMissingCertificates,
-  offerWaitlistSeat,
-  saveSiteSettings,
-  scanQrAndMarkAttendance,
-  updateEvent,
-  updateStudentAccount,
-  updateVenue,
-  type AdminOverviewData,
-} from '../lib/api.ts';
+import { clearSavedAdminAccount } from '../lib/accountVault.ts';
+import { apiFetch } from '../lib/api.ts';
+import { saveAdminFullBackup, type AdminFullBackupEnvelope } from '../lib/campusBackup.ts';
 import { downloadCertificatePdf } from '../lib/pdfCertificate.ts';
 import { getDict, type LanguageCode } from '../i18n/index.ts';
-import type {
-  Announcement,
-  CampusEvent,
-  EventCategory,
-  UserSession,
-  Venue,
-} from '../types.ts';
+import type { CampusEvent, CertificateItem, EventCategory, Venue } from '../types.ts';
 
 interface AdminDashboardPageProps {
   lang: LanguageCode;
-  adminUser: UserSession;
   events: CampusEvent[];
   categories: EventCategory[];
   venues: Venue[];
-  announcements: Announcement[];
   settings: Record<string, string>;
   onRefreshPublic: () => Promise<void>;
   onAccountErased: () => Promise<void>;
@@ -80,22 +55,124 @@ type AdminTab =
   | 'analytics'
   | 'settings';
 
-function readLocalQrFileAsDataUrl(file: File): Promise<string> {
+interface AdminOverviewData {
+  kpis: {
+    totalStudents: number;
+    totalEvents: number;
+    totalRegistrations: number;
+    liveStudentRegistrations: number;
+    totalSeatOccupancy: number;
+    totalAttendance: number;
+    upcomingEvents: number;
+    completedEvents: number;
+    fullyBookedEvents: number;
+    totalCertificates: number;
+  };
+  students: Array<{
+    id: number;
+    full_name: string;
+    usn: string;
+    department: string;
+    year: number;
+    section: string;
+    email: string;
+    is_active: number;
+    password_reset_requested: number;
+  }>;
+  registrations: Array<{
+    id: number;
+    registration_code: string;
+    event_id: number;
+    student_name: string;
+    usn: string;
+    department: string;
+    event_title: string;
+    event_date: string;
+    team_name: string | null;
+    status: string;
+    attendance_marked_at: string | null;
+    certificate_code: string | null;
+  }>;
+  waitingLists: Array<{
+    id: number;
+    event_title: string;
+    student_name: string;
+    usn: string;
+    position: number;
+    status: string;
+  }>;
+  attendanceList: Array<{
+    id: number;
+    registration_code: string;
+    student_name: string;
+    usn: string;
+    department: string;
+    event_title: string;
+    marked_at: string;
+  }>;
+  certificates: CertificateItem[];
+  feedbacks: Array<{
+    id: number;
+    student_name: string;
+    usn: string;
+    event_title: string;
+    rating: number;
+    overall_experience: string;
+    comments: string;
+    suggestions: string;
+  }>;
+  analytics: {
+    eventStats: Array<{
+      id: number;
+      title_en: string;
+      max_seats: number;
+      registered_count: number;
+      status: string;
+      category_name: string;
+      attendance_count: number;
+      live_registrations: number;
+    }>;
+    deptStats: Array<{ department: string; count: number }>;
+  };
+}
+
+function readImageFile(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('Failed to read QR image file.'));
+    reader.onload = () => {
+      const raw = String(reader.result || '');
+      if (raw.length <= 1_800_000 && /^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(raw)) {
+        resolve(raw);
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        const maxDim = 1600;
+        const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round((img.width || 800) * scale));
+        canvas.height = Math.max(1, Math.round((img.height || 600) * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(raw);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/png'));
+      };
+      img.onerror = () => resolve(raw);
+      img.src = raw;
+    };
+    reader.onerror = () => reject(new Error('Failed to read file'));
     reader.readAsDataURL(file);
   });
 }
 
 export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   lang,
-  adminUser,
   events,
   categories,
   venues,
-  announcements,
   settings,
   onRefreshPublic,
   onAccountErased,
@@ -128,7 +205,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     min_team_size: 2,
     max_team_size: 4,
     is_featured: false,
-    status: 'upcoming' as 'upcoming' | 'completed' | 'cancelled',
+    status: 'upcoming',
     image_url: '',
   });
 
@@ -152,7 +229,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
-  // Notification Broadcast & Announcements state
+  // Notification Broadcast state
   const [notifForm, setNotifForm] = useState({
     event_id: '',
     title_en: '',
@@ -161,14 +238,6 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     message_en: '',
     message_kn: '',
     message_hi: '',
-  });
-
-  const [annForm, setAnnForm] = useState({
-    title_en: '',
-    title_kn: '',
-    title_hi: '',
-    body_en: '',
-    is_pinned: true,
   });
 
   // Venue Form state
@@ -195,60 +264,27 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const [waitlistHours, setWaitlistHours] = useState(Number(settings.waitlist_claim_hours || 12));
   const [savingLogo, setSavingLogo] = useState(false);
 
-  // Student password reset state
-  const [resettingStudentId, setResettingStudentId] = useState<number | null>(null);
-  const [resetNewPassword, setResetNewPassword] = useState('');
-  const [savingStudentAction, setSavingStudentAction] = useState(false);
-
-  // Erase admin account confirmation
-  const [confirmEraseAccount, setConfirmEraseAccount] = useState(false);
-  const [eraseAccountPassword, setEraseAccountPassword] = useState('');
-  const [eraseAccountError, setEraseAccountError] = useState('');
-  const [erasingAccount, setErasingAccount] = useState(false);
-
   useEffect(() => {
     setLogoPreview(settings.college_logo_data_url || '');
     setMapPreview(settings.campus_map_image_data_url || '');
     setWaitlistHours(Number(settings.waitlist_claim_hours || 12));
   }, [settings]);
 
-  const loadAdminOverview = useCallback(async () => {
-    try {
-      const res = await fetchAdminOverviewData();
-      setData(res);
-    } catch (err) {
-      setErrorBanner(formatReadableError(err));
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadAdminOverview();
-  }, [loadAdminOverview]);
-
-  useEffect(() => {
-    setEvForm((prev) => ({
-      ...prev,
-      category_id: categories.some((c) => c.id === prev.category_id)
-        ? prev.category_id
-        : categories[0]?.id || 0,
-      venue_id: venues.some((v) => v.id === prev.venue_id)
-        ? prev.venue_id
-        : venues[0]?.id || 0,
-    }));
-  }, [categories, venues]);
-
   const handleInstantLogoChange = async (file: File) => {
     setErrorBanner('');
     setStatusBanner('');
     setSavingLogo(true);
     try {
-      const dataUrl = await compressImageFile(file);
-      await saveSiteSettings({ college_logo_data_url: dataUrl });
+      const dataUrl = await readImageFile(file);
+      await apiFetch('/api/admin/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ college_logo_data_url: dataUrl }),
+      });
       setLogoPreview(dataUrl);
       setStatusBanner(t.admin.logoUpdated);
       await onRefreshPublic();
     } catch (err) {
-      setErrorBanner(formatReadableError(err));
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to upload AMC logo.');
     } finally {
       setSavingLogo(false);
     }
@@ -259,16 +295,60 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     setStatusBanner('');
     setSavingLogo(true);
     try {
-      await saveSiteSettings({ college_logo_data_url: '' });
+      await apiFetch('/api/admin/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ college_logo_data_url: '' }),
+      });
       setLogoPreview('');
       setStatusBanner('AMC College logo reset to default emblem.');
       await onRefreshPublic();
     } catch (err) {
-      setErrorBanner(formatReadableError(err));
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to remove AMC logo.');
     } finally {
       setSavingLogo(false);
     }
   };
+
+  // Reset student password inline
+  const [resetStudentId, setResetStudentId] = useState<number | null>(null);
+  const [resetNewPass, setResetNewPass] = useState('');
+  const [showResetPass, setShowResetPass] = useState(false);
+
+  // Erase admin account confirmation
+  const [confirmEraseAccount, setConfirmEraseAccount] = useState(false);
+  const [eraseAccountPassword, setEraseAccountPassword] = useState('');
+  const [eraseAccountError, setEraseAccountError] = useState('');
+  const [erasingAccount, setErasingAccount] = useState(false);
+
+  const loadAdminOverview = useCallback(async () => {
+    try {
+      const res = await apiFetch<AdminOverviewData>('/api/admin/overview');
+      setData(res);
+      apiFetch<AdminFullBackupEnvelope>('/api/admin/backup')
+        .then((backup) => saveAdminFullBackup({ updatedAt: backup.updatedAt, data: backup.data }))
+        .catch(() => {});
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : t.common.errorGeneric);
+    }
+  }, [t.common.errorGeneric]);
+
+  useEffect(() => {
+    loadAdminOverview();
+  }, [loadAdminOverview]);
+
+  useEffect(() => {
+    setEvForm((prev) => ({
+      ...prev,
+      category_id:
+        categories.some((c) => c.id === prev.category_id)
+          ? prev.category_id
+          : categories[0]?.id || 0,
+      venue_id:
+        venues.some((v) => v.id === prev.venue_id)
+          ? prev.venue_id
+          : venues[0]?.id || 0,
+    }));
+  }, [categories, venues]);
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -288,28 +368,39 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       setStatusBanner('');
       setScanResult(null);
       try {
-        const res = await scanQrAndMarkAttendance(rawQr, scanEventId ? Number(scanEventId) : null);
+        const res = await apiFetch<{
+          verified: boolean;
+          certificate_code: string;
+          registration: {
+            student_name: string;
+            usn: string;
+            title_en: string;
+            registration_code: string;
+          };
+        }>('/api/admin/attendance/scan', {
+          method: 'POST',
+          body: JSON.stringify({
+            qr_input: rawQr,
+            event_id: scanEventId ? Number(scanEventId) : null,
+          }),
+        });
         setScanResult({
           ...res.registration,
           certificate_code: res.certificate_code,
         });
-        setStatusBanner(
-          `Attendance verified for ${res.registration.student_name} (${res.registration.usn}).`
-        );
+        setStatusBanner(`Attendance verified for ${res.registration.student_name} (${res.registration.usn}).`);
         await loadAdminOverview();
       } catch (err) {
-        setErrorBanner(formatReadableError(err));
+        setErrorBanner(err instanceof Error ? err.message : t.common.errorGeneric);
       }
     },
-    [scanEventId, loadAdminOverview]
+    [scanEventId, loadAdminOverview, t.common.errorGeneric]
   );
 
   const startCamera = async () => {
     setErrorBanner('');
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment' },
-      });
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
       streamRef.current = stream;
       setCameraActive(true);
       setTimeout(() => {
@@ -319,9 +410,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         }
       }, 50);
     } catch {
-      setErrorBanner(
-        'Camera access unavailable. Use QR Image upload or Registration ID verification.'
-      );
+      setErrorBanner('Camera access unavailable. Use QR Image upload or Registration ID verification.');
     }
   };
 
@@ -342,7 +431,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
           if (code?.data) {
             stopCamera();
             setScanInput(code.data);
-            void verifyQrCode(code.data);
+            verifyQrCode(code.data);
             return;
           }
         }
@@ -355,55 +444,25 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
   const handleQrImageUpload = async (file: File) => {
     setErrorBanner('');
-    try {
-      const dataUrl = await readLocalQrFileAsDataUrl(file);
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        canvas.width = img.width;
-        canvas.height = img.height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-        ctx.drawImage(img, 0, 0);
-        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const code = jsQR(imageData.data, imageData.width, imageData.height);
-        if (code?.data) {
-          setScanInput(code.data);
-          void verifyQrCode(code.data);
-        } else {
-          setErrorBanner('No QR code detected in the uploaded image.');
-        }
-      };
-      img.src = dataUrl;
-    } catch (err) {
-      setErrorBanner(formatReadableError(err));
-    }
-  };
-
-  const resetEventForm = () => {
-    setEditingEventId(null);
-    setEvForm({
-      category_id: categories[0]?.id || 0,
-      venue_id: venues[0]?.id || 0,
-      title_en: '',
-      title_kn: '',
-      title_hi: '',
-      description_en: '',
-      description_kn: '',
-      description_hi: '',
-      event_date: '2026-12-30',
-      start_time: '10:00',
-      end_time: '13:00',
-      registration_deadline: '2026-12-28',
-      department: 'All Departments',
-      max_seats: 100,
-      is_team_event: false,
-      min_team_size: 2,
-      max_team_size: 4,
-      is_featured: false,
-      status: 'upcoming',
-      image_url: '',
-    });
+    const dataUrl = await readImageFile(file);
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = img.width;
+      canvas.height = img.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0);
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const code = jsQR(imageData.data, imageData.width, imageData.height);
+      if (code?.data) {
+        setScanInput(code.data);
+        verifyQrCode(code.data);
+      } else {
+        setErrorBanner('No QR code detected in the uploaded image.');
+      }
+    };
+    img.src = dataUrl;
   };
 
   const handleSaveEvent = async (e: React.FormEvent) => {
@@ -412,29 +471,33 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     setStatusBanner('');
     try {
       if (editingEventId) {
-        await updateEvent(editingEventId, evForm);
-        setStatusBanner('Event updated and saved to database.');
+        await apiFetch(`/api/admin/events/${editingEventId}`, {
+          method: 'PUT',
+          body: JSON.stringify(evForm),
+        });
+        setStatusBanner('Event updated.');
       } else {
-        await createEvent(evForm);
-        setStatusBanner('New event created and saved to database.');
+        await apiFetch('/api/admin/events', {
+          method: 'POST',
+          body: JSON.stringify(evForm),
+        });
+        setStatusBanner('New event created.');
       }
       setShowEventForm(false);
-      resetEventForm();
+      setEditingEventId(null);
       await Promise.all([onRefreshPublic(), loadAdminOverview()]);
     } catch (err) {
-      setErrorBanner(formatReadableError(err));
+      setErrorBanner(err instanceof Error ? err.message : t.common.errorGeneric);
     }
   };
 
   const handleDeleteEvent = async (id: number) => {
-    setErrorBanner('');
-    setStatusBanner('');
     try {
-      await deleteEvent(id);
+      await apiFetch(`/api/admin/events/${id}`, { method: 'DELETE' });
       setStatusBanner('Event deleted.');
       await Promise.all([onRefreshPublic(), loadAdminOverview()]);
     } catch (err) {
-      setErrorBanner(formatReadableError(err));
+      setErrorBanner(err instanceof Error ? err.message : t.common.errorGeneric);
     }
   };
 
@@ -455,10 +518,10 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       registration_deadline: ev.registration_deadline,
       department: ev.department,
       max_seats: ev.max_seats,
-      is_team_event: Boolean(ev.is_team_event),
+      is_team_event: ev.is_team_event === 1,
       min_team_size: ev.min_team_size,
       max_team_size: ev.max_team_size,
-      is_featured: Boolean(ev.is_featured),
+      is_featured: ev.is_featured === 1,
       status: ev.status,
       image_url: ev.image_url || '',
     });
@@ -620,7 +683,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 <div>
                   <h2 className="font-display text-base font-bold text-[#0B1D3A]">{t.admin.uploadLogo}</h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Displayed in the header, QR entry passes, login screens, and participation certificates across all devices.
+                    Displayed in the header, QR entry passes, login screens, and participation certificates.
                   </p>
                 </div>
               </div>
@@ -664,7 +727,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  resetEventForm();
+                  setEditingEventId(null);
                   setShowEventForm((p) => !p);
                 }}
                 className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#0B1D3A] text-white inline-flex items-center gap-1.5"
@@ -755,15 +818,11 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     onChange={(e) => setEvForm({ ...evForm, venue_id: Number(e.target.value) })}
                     className="h-10 px-2.5 text-xs border border-slate-300 rounded-lg bg-white"
                   >
-                    {venues.length === 0 ? (
-                      <option value={0}>No Venues Yet</option>
-                    ) : (
-                      venues.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.name_en}
-                        </option>
-                      ))
-                    )}
+                    {venues.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name_en}
+                      </option>
+                    ))}
                   </select>
                   <input
                     type="text"
@@ -774,12 +833,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   />
                   <select
                     value={evForm.status}
-                    onChange={(e) =>
-                      setEvForm({
-                        ...evForm,
-                        status: e.target.value as 'upcoming' | 'completed' | 'cancelled',
-                      })
-                    }
+                    onChange={(e) => setEvForm({ ...evForm, status: e.target.value })}
                     className="h-10 px-2.5 text-xs border border-slate-300 rounded-lg bg-white"
                   >
                     <option value="upcoming">Upcoming</option>
@@ -849,28 +903,6 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     />
                     <span>Team Event</span>
                   </label>
-                  {evForm.is_team_event && (
-                    <div className="inline-flex items-center gap-2">
-                      <span className="text-slate-600">Team Size:</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={20}
-                        value={evForm.min_team_size}
-                        onChange={(e) => setEvForm({ ...evForm, min_team_size: Number(e.target.value) })}
-                        className="w-14 h-8 px-2 border border-slate-300 rounded"
-                      />
-                      <span>to</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={20}
-                        value={evForm.max_team_size}
-                        onChange={(e) => setEvForm({ ...evForm, max_team_size: Number(e.target.value) })}
-                        className="w-14 h-8 px-2 border border-slate-300 rounded"
-                      />
-                    </div>
-                  )}
                   <label className="inline-flex items-center gap-2 cursor-pointer">
                     <input
                       type="checkbox"
@@ -881,30 +913,20 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   </label>
                   <label className="inline-flex items-center gap-2 cursor-pointer text-[#0B1D3A] font-semibold">
                     <Upload className="w-3.5 h-3.5" />
-                    <span>{evForm.image_url ? 'Change Event Image' : 'Upload Event Image'}</span>
+                    <span>Upload Event Image</span>
                     <input
                       type="file"
                       accept="image/png,image/jpeg,image/webp"
                       className="hidden"
                       onChange={async (e) => {
                         const file = e.target.files?.[0];
-                        e.target.value = '';
                         if (file) {
-                          const url = await compressImageFile(file);
-                          setEvForm((prev) => ({ ...prev, image_url: url }));
+                          const url = await readImageFile(file);
+                          setEvForm({ ...evForm, image_url: url });
                         }
                       }}
                     />
                   </label>
-                  {evForm.image_url && (
-                    <button
-                      type="button"
-                      onClick={() => setEvForm({ ...evForm, image_url: '' })}
-                      className="text-red-600 hover:underline font-semibold"
-                    >
-                      Remove Image
-                    </button>
-                  )}
                 </div>
 
                 <div className="flex justify-end gap-2">
@@ -940,42 +962,34 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {events.length === 0 ? (
-                      <tr>
-                        <td colSpan={5} className="py-8 px-4 text-center text-sm text-slate-500">
-                          No events added yet. Click &ldquo;{t.admin.addEvent}&rdquo; above to create one.
+                    {events.map((ev) => (
+                      <tr key={ev.id} className="hover:bg-slate-50">
+                        <td className="py-3 px-4 font-medium text-[#0B1D3A]">{ev.title_en}</td>
+                        <td className="py-3 px-4 tabular-nums text-slate-600">{ev.event_date}</td>
+                        <td className="py-3 px-4 font-mono tabular-nums">
+                          {ev.registered_count}/{ev.max_seats}
+                        </td>
+                        <td className="py-3 px-4 capitalize text-slate-600">{ev.status}</td>
+                        <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => openEditEvent(ev)}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-[#0B1D3A] hover:underline"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            {t.admin.editEvent}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteEvent(ev.id)}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-red-600 hover:underline"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            {t.admin.deleteEvent}
+                          </button>
                         </td>
                       </tr>
-                    ) : (
-                      events.map((ev) => (
-                        <tr key={ev.id} className="hover:bg-slate-50">
-                          <td className="py-3 px-4 font-medium text-[#0B1D3A]">{ev.title_en}</td>
-                          <td className="py-3 px-4 tabular-nums text-slate-600">{ev.event_date}</td>
-                          <td className="py-3 px-4 font-mono tabular-nums">
-                            {ev.registered_count}/{ev.max_seats}
-                          </td>
-                          <td className="py-3 px-4 capitalize text-slate-600">{ev.status}</td>
-                          <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() => openEditEvent(ev)}
-                              className="inline-flex items-center gap-1 text-xs font-semibold text-[#0B1D3A] hover:underline"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" />
-                              {t.admin.editEvent}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteEvent(ev.id)}
-                              className="inline-flex items-center gap-1 text-xs font-semibold text-red-600 hover:underline"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              {t.admin.deleteEvent}
-                            </button>
-                          </td>
-                        </tr>
-                      ))
-                    )}
+                    ))}
                   </tbody>
                 </table>
               </div>
@@ -1007,22 +1021,15 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   type="button"
                   onClick={async () => {
                     if (!newCatEn.trim()) return;
-                    setErrorBanner('');
-                    setStatusBanner('');
-                    try {
-                      await createCategory({
-                        name_en: newCatEn,
-                        name_kn: newCatKn,
-                        name_hi: newCatHi,
-                      });
-                      setNewCatEn('');
-                      setNewCatKn('');
-                      setNewCatHi('');
-                      setStatusBanner('Category added and saved to cloud database.');
-                      await onRefreshPublic();
-                    } catch (err) {
-                      setErrorBanner(formatReadableError(err));
-                    }
+                    await apiFetch('/api/admin/categories', {
+                      method: 'POST',
+                      body: JSON.stringify({ name_en: newCatEn, name_kn: newCatKn, name_hi: newCatHi }),
+                    });
+                    setNewCatEn('');
+                    setNewCatKn('');
+                    setNewCatHi('');
+                    setStatusBanner('Category added.');
+                    await onRefreshPublic();
                   }}
                   className="h-9 px-4 text-xs font-semibold rounded-lg bg-[#0B1D3A] text-white"
                 >
@@ -1081,8 +1088,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     className="hidden"
                     onChange={(e) => {
                       const f = e.target.files?.[0];
-                      e.target.value = '';
-                      if (f) void handleQrImageUpload(f);
+                      if (f) handleQrImageUpload(f);
                     }}
                   />
                 </label>
@@ -1099,7 +1105,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                void verifyQrCode(scanInput);
+                verifyQrCode(scanInput);
               }}
               className="flex flex-col sm:flex-row gap-3"
             >
@@ -1120,7 +1126,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
             {scanResult && (
               <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 space-y-2 text-sm">
-                <p className="font-bold text-emerald-900">Verified Entry &amp; Attendance Marked</p>
+                <p className="font-bold text-emerald-900">Verified Entry & Attendance Marked</p>
                 <p>
                   <strong>Student:</strong> {scanResult.student_name} ({scanResult.usn})
                 </p>
@@ -1149,123 +1155,93 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     <th className="py-3 px-4">Name</th>
                     <th className="py-3 px-4">Dept / Yr</th>
                     <th className="py-3 px-4">Email</th>
-                    <th className="py-3 px-4">Status</th>
                     <th className="py-3 px-4 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {data.students.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="py-8 px-4 text-center text-sm text-slate-500">
-                        No registered student profiles yet.
+                  {data.students.map((s) => (
+                    <tr key={s.id}>
+                      <td className="py-3 px-4 font-mono font-semibold text-[#0B1D3A]">{s.usn}</td>
+                      <td className="py-3 px-4 font-medium">
+                        {s.full_name}
+                        {s.password_reset_requested === 1 && (
+                          <span className="ml-2 text-[11px] font-semibold text-amber-700">
+                            (Reset Requested)
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-slate-600">
+                        {s.department} · Yr {s.year} ({s.section})
+                      </td>
+                      <td className="py-3 px-4 text-slate-600">{s.email}</td>
+                      <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiFetch(`/api/admin/students/${s.id}`, {
+                              method: 'PATCH',
+                              body: JSON.stringify({ is_active: s.is_active === 0 }),
+                            });
+                            await loadAdminOverview();
+                          }}
+                          className="text-xs font-semibold text-[#0B1D3A] hover:underline"
+                        >
+                          {s.is_active === 1 ? 'Deactivate' : 'Activate'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setResetStudentId(s.id);
+                            setResetNewPass('');
+                          }}
+                          className="text-xs font-semibold text-[#B4690E] hover:underline"
+                        >
+                          Reset Password
+                        </button>
                       </td>
                     </tr>
-                  ) : (
-                    data.students.map((s) => (
-                      <tr key={s.id}>
-                        <td className="py-3 px-4 font-mono font-semibold text-[#0B1D3A]">{s.usn}</td>
-                        <td className="py-3 px-4 font-medium">{s.full_name}</td>
-                        <td className="py-3 px-4 text-slate-600">
-                          {s.department} · Yr {s.year} ({s.section})
-                        </td>
-                        <td className="py-3 px-4 text-slate-600">{s.email}</td>
-                        <td className="py-3 px-4 space-y-1">
-                          <span
-                            className={`text-xs font-semibold block ${
-                              s.is_active ? 'text-emerald-700' : 'text-red-600'
-                            }`}
-                          >
-                            {s.is_active ? 'Active' : 'Inactive'}
-                          </span>
-                          {s.password_reset_requested && (
-                            <span className="inline-block text-[11px] font-semibold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded">
-                              Reset Requested
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap space-y-2">
-                          {resettingStudentId === s.id ? (
-                            <div className="inline-flex items-center gap-1.5">
-                              <input
-                                type="password"
-                                minLength={8}
-                                value={resetNewPassword}
-                                onChange={(e) => setResetNewPassword(e.target.value)}
-                                placeholder="Strong password (8+ chars, Aa1)"
-                                className="h-8 w-44 px-2 text-xs border border-slate-300 rounded"
-                              />
-                              <button
-                                type="button"
-                                disabled={savingStudentAction || resetNewPassword.length < 8}
-                                onClick={async () => {
-                                  setErrorBanner('');
-                                  setSavingStudentAction(true);
-                                  try {
-                                    await updateStudentAccount(s.id, { new_password: resetNewPassword });
-                                    setStatusBanner(`Password updated for ${s.full_name} (${s.usn}).`);
-                                    setResettingStudentId(null);
-                                    setResetNewPassword('');
-                                    await loadAdminOverview();
-                                  } catch (err) {
-                                    setErrorBanner(formatReadableError(err));
-                                  } finally {
-                                    setSavingStudentAction(false);
-                                  }
-                                }}
-                                className="h-8 px-2.5 text-xs font-semibold rounded bg-[#0B1D3A] text-white disabled:opacity-50"
-                              >
-                                Save
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setResettingStudentId(null);
-                                  setResetNewPassword('');
-                                }}
-                                className="h-8 px-2 text-xs font-semibold text-slate-600 hover:underline"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          ) : (
-                            <div className="inline-flex items-center gap-3">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setResettingStudentId(s.id);
-                                  setResetNewPassword('');
-                                }}
-                                className="text-xs font-semibold text-[#B4690E] hover:underline"
-                              >
-                                Reset Password
-                              </button>
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  setErrorBanner('');
-                                  try {
-                                    await updateStudentAccount(s.id, { is_active: !s.is_active });
-                                    setStatusBanner(
-                                      `${s.full_name} marked ${!s.is_active ? 'active' : 'inactive'}.`
-                                    );
-                                    await loadAdminOverview();
-                                  } catch (err) {
-                                    setErrorBanner(formatReadableError(err));
-                                  }
-                                }}
-                                className="text-xs font-semibold text-[#0B1D3A] hover:underline"
-                              >
-                                {s.is_active ? 'Deactivate' : 'Activate'}
-                              </button>
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    ))
-                  )}
+                  ))}
                 </tbody>
               </table>
             </div>
+            {resetStudentId && (
+              <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center gap-3">
+                <span className="text-xs font-semibold text-[#0B1D3A]">New Password (min 6 chars):</span>
+                <div className="relative">
+                  <input
+                    type={showResetPass ? 'text' : 'password'}
+                    value={resetNewPass}
+                    onChange={(e) => setResetNewPass(e.target.value)}
+                    className="h-9 pl-3 pr-9 text-xs border border-slate-300 rounded-lg"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowResetPass((prev) => !prev)}
+                    aria-label={showResetPass ? 'Hide password' : 'View password'}
+                    title={showResetPass ? 'Hide password' : 'View password'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-[#0B1D3A]"
+                  >
+                    {showResetPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (resetNewPass.length < 6) return;
+                    await apiFetch(`/api/admin/students/${resetStudentId}`, {
+                      method: 'PATCH',
+                      body: JSON.stringify({ new_password: resetNewPass }),
+                    });
+                    setResetStudentId(null);
+                    setStatusBanner('Student password updated.');
+                    await loadAdminOverview();
+                  }}
+                  className="h-9 px-3 text-xs font-semibold rounded-lg bg-[#0B1D3A] text-white"
+                >
+                  Save Password
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -1275,12 +1251,9 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
             <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
               <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="font-display text-lg font-bold text-[#0B1D3A]">
-                    {t.admin.tabs.registrations}
-                  </h2>
+                  <h2 className="font-display text-lg font-bold text-[#0B1D3A]">{t.admin.tabs.registrations}</h2>
                   <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                    Live student records: {data.registrations.length} · Total seat occupancy across events:{' '}
-                    {data.kpis.totalSeatOccupancy}
+                    Live student records: {data.registrations.length} · Total seat occupancy across events: {data.kpis.totalSeatOccupancy}
                   </p>
                 </div>
               </div>
@@ -1300,8 +1273,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     {data.registrations.length === 0 ? (
                       <tr>
                         <td colSpan={6} className="py-8 px-4 text-center text-sm text-slate-500">
-                          No live student registrations yet. Once a student registers for an event, their
-                          ticket record appears here.
+                          No live student registrations yet. Once a student registers for an event, their ticket record appears here.
                         </td>
                       </tr>
                     ) : (
@@ -1309,8 +1281,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                         <tr key={r.id}>
                           <td className="py-3 px-4 font-mono text-xs">{r.registration_code}</td>
                           <td className="py-3 px-4">
-                            {r.student_name}{' '}
-                            <span className="font-mono text-xs text-slate-500">({r.usn})</span>
+                            {r.student_name} <span className="font-mono text-xs text-slate-500">({r.usn})</span>
                           </td>
                           <td className="py-3 px-4">{r.event_title}</td>
                           <td className="py-3 px-4 text-slate-600">{r.team_name || '—'}</td>
@@ -1328,11 +1299,9 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
             <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
               <div className="px-6 py-4 border-b border-slate-200">
-                <h3 className="font-display text-base font-bold text-[#0B1D3A]">
-                  Event Seat Occupancy Breakdown
-                </h3>
+                <h3 className="font-display text-base font-bold text-[#0B1D3A]">Event Seat Occupancy Breakdown</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Live registration counts synchronized across every campus event.
+                  Shows pre-seeded baseline event seats combined with live student registrations.
                 </p>
               </div>
               <div className="overflow-x-auto">
@@ -1341,23 +1310,28 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     <tr>
                       <th className="py-3 px-4">Event</th>
                       <th className="py-3 px-4">Category</th>
+                      <th className="py-3 px-4">Baseline Seats</th>
                       <th className="py-3 px-4">Live Registrations</th>
                       <th className="py-3 px-4">Total Occupied / Capacity</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {data.analytics.eventStats.map((ev) => (
-                      <tr key={ev.id}>
-                        <td className="py-2.5 px-4 font-medium text-[#0B1D3A]">{ev.title_en}</td>
-                        <td className="py-2.5 px-4 text-slate-600">{ev.category_name}</td>
-                        <td className="py-2.5 px-4 tabular-nums font-semibold text-[#0B1D3A]">
-                          {ev.live_registrations}
-                        </td>
-                        <td className="py-2.5 px-4 tabular-nums">
-                          {ev.registered_count} / {ev.max_seats}
-                        </td>
-                      </tr>
-                    ))}
+                    {data.analytics.eventStats.map((ev) => {
+                      const baselineSeats = Math.max(0, ev.registered_count - ev.live_registrations);
+                      return (
+                        <tr key={ev.id}>
+                          <td className="py-2.5 px-4 font-medium text-[#0B1D3A]">{ev.title_en}</td>
+                          <td className="py-2.5 px-4 text-slate-600">{ev.category_name}</td>
+                          <td className="py-2.5 px-4 tabular-nums text-slate-600">{baselineSeats}</td>
+                          <td className="py-2.5 px-4 tabular-nums font-semibold text-[#0B1D3A]">
+                            {ev.live_registrations}
+                          </td>
+                          <td className="py-2.5 px-4 tabular-nums">
+                            {ev.registered_count} / {ev.max_seats}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1369,9 +1343,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         {tab === 'waitingLists' && data && (
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-200">
-              <h2 className="font-display text-lg font-bold text-[#0B1D3A]">
-                {t.admin.tabs.waitingLists}
-              </h2>
+              <h2 className="font-display text-lg font-bold text-[#0B1D3A]">{t.admin.tabs.waitingLists}</h2>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs sm:text-sm">
@@ -1382,50 +1354,18 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     <th className="py-3 px-4">Student</th>
                     <th className="py-3 px-4">USN</th>
                     <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {data.waitingLists.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="py-8 px-4 text-center text-sm text-slate-500">
-                        No students currently in waiting lists.
-                      </td>
+                  {data.waitingLists.map((w) => (
+                    <tr key={w.id}>
+                      <td className="py-3 px-4 font-mono tabular-nums">{w.position}</td>
+                      <td className="py-3 px-4">{w.event_title}</td>
+                      <td className="py-3 px-4">{w.student_name}</td>
+                      <td className="py-3 px-4 font-mono">{w.usn}</td>
+                      <td className="py-3 px-4 capitalize">{w.status}</td>
                     </tr>
-                  ) : (
-                    data.waitingLists.map((w) => (
-                      <tr key={w.id}>
-                        <td className="py-3 px-4 font-mono tabular-nums">{w.position}</td>
-                        <td className="py-3 px-4">{w.event_title}</td>
-                        <td className="py-3 px-4">{w.student_name}</td>
-                        <td className="py-3 px-4 font-mono">{w.usn}</td>
-                        <td className="py-3 px-4 capitalize">{w.status}</td>
-                        <td className="py-3 px-4 text-right">
-                          {w.status === 'waiting' && (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                setErrorBanner('');
-                                try {
-                                  await offerWaitlistSeat(
-                                    w.id,
-                                    Number(settings.waitlist_claim_hours || 12)
-                                  );
-                                  setStatusBanner(`Seat offered to ${w.student_name}.`);
-                                  await loadAdminOverview();
-                                } catch (err) {
-                                  setErrorBanner(formatReadableError(err));
-                                }
-                              }}
-                              className="text-xs font-semibold text-[#B4690E] hover:underline"
-                            >
-                              Offer Seat
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    ))
-                  )}
+                  ))}
                 </tbody>
               </table>
             </div>
@@ -1436,9 +1376,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         {tab === 'attendance' && data && (
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-200">
-              <h2 className="font-display text-lg font-bold text-[#0B1D3A]">
-                {t.admin.tabs.attendance}
-              </h2>
+              <h2 className="font-display text-lg font-bold text-[#0B1D3A]">{t.admin.tabs.attendance}</h2>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs sm:text-sm">
@@ -1452,25 +1390,15 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {data.attendanceList.length === 0 ? (
-                    <tr>
-                      <td colSpan={5} className="py-8 px-4 text-center text-sm text-slate-500">
-                        No attendance records verified yet.
-                      </td>
+                  {data.attendanceList.map((a) => (
+                    <tr key={a.id}>
+                      <td className="py-3 px-4 font-mono">{a.registration_code}</td>
+                      <td className="py-3 px-4">{a.student_name}</td>
+                      <td className="py-3 px-4 font-mono">{a.usn}</td>
+                      <td className="py-3 px-4">{a.event_title}</td>
+                      <td className="py-3 px-4 tabular-nums text-slate-600">{a.marked_at}</td>
                     </tr>
-                  ) : (
-                    data.attendanceList.map((a) => (
-                      <tr key={a.id}>
-                        <td className="py-3 px-4 font-mono">{a.registration_code}</td>
-                        <td className="py-3 px-4">{a.student_name}</td>
-                        <td className="py-3 px-4 font-mono">{a.usn}</td>
-                        <td className="py-3 px-4">{a.event_title}</td>
-                        <td className="py-3 px-4 tabular-nums text-slate-600">
-                          {a.marked_at.slice(0, 16).replace('T', ' ')}
-                        </td>
-                      </tr>
-                    ))
-                  )}
+                  ))}
                 </tbody>
               </table>
             </div>
@@ -1481,20 +1409,19 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         {tab === 'certificates' && data && (
           <div className="space-y-4">
             <div className="flex items-center justify-between">
-              <h2 className="font-display text-xl font-bold text-[#0B1D3A]">
-                {t.admin.tabs.certificates}
-              </h2>
+              <h2 className="font-display text-xl font-bold text-[#0B1D3A]">{t.admin.tabs.certificates}</h2>
               <button
                 type="button"
                 onClick={async () => {
-                  setErrorBanner('');
-                  setStatusBanner('');
                   try {
-                    const issued = await generateMissingCertificates();
-                    setStatusBanner(`Generated ${issued} new certificate(s) for verified attendees.`);
+                    const res = await apiFetch<{ issued: number }>('/api/admin/certificates/generate', {
+                      method: 'POST',
+                      body: JSON.stringify({}),
+                    });
+                    setStatusBanner(`Generated ${res.issued} new certificate(s) for verified attendees.`);
                     await loadAdminOverview();
                   } catch (err) {
-                    setErrorBanner(formatReadableError(err));
+                    setErrorBanner(err instanceof Error ? err.message : 'Unable to generate certificates');
                   }
                 }}
                 className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#0B1D3A] text-white"
@@ -1515,43 +1442,33 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {data.certificates.length === 0 ? (
-                      <tr>
-                        <td colSpan={5} className="py-8 px-4 text-center text-sm text-slate-500">
-                          No certificates issued yet. Verify attendance at the QR scanner to issue certificates.
+                    {data.certificates.map((c) => (
+                      <tr key={c.id}>
+                        <td className="py-3 px-4 font-mono font-semibold text-[#B4690E]">{c.certificate_code}</td>
+                        <td className="py-3 px-4">
+                          {c.student_name} ({c.usn})
+                        </td>
+                        <td className="py-3 px-4">
+                          {c.title_en || (c as typeof c & { event_title?: string }).event_title || '—'}
+                        </td>
+                        <td className="py-3 px-4 tabular-nums">{String(c.issued_at || '').slice(0, 10)}</td>
+                        <td className="py-3 px-4 text-right">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              try {
+                                downloadCertificatePdf(c, logoPreview);
+                              } catch (err) {
+                                setErrorBanner(err instanceof Error ? err.message : 'Unable to generate certificate PDF');
+                              }
+                            }}
+                            className="text-xs font-semibold text-[#0B1D3A] hover:underline"
+                          >
+                            Download PDF
+                          </button>
                         </td>
                       </tr>
-                    ) : (
-                      data.certificates.map((c) => (
-                        <tr key={c.id}>
-                          <td className="py-3 px-4 font-mono font-semibold text-[#B4690E]">
-                            {c.certificate_code}
-                          </td>
-                          <td className="py-3 px-4">
-                            {c.student_name} ({c.usn})
-                          </td>
-                          <td className="py-3 px-4">{c.title_en || '—'}</td>
-                          <td className="py-3 px-4 tabular-nums">
-                            {String(c.issued_at || '').slice(0, 10)}
-                          </td>
-                          <td className="py-3 px-4 text-right">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                try {
-                                  downloadCertificatePdf(c, logoPreview);
-                                } catch (err) {
-                                  setErrorBanner(formatReadableError(err));
-                                }
-                              }}
-                              className="text-xs font-semibold text-[#0B1D3A] hover:underline"
-                            >
-                              Download PDF
-                            </button>
-                          </td>
-                        </tr>
-                      ))
-                    )}
+                    ))}
                   </tbody>
                 </table>
               </div>
@@ -1561,186 +1478,73 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
         {/* NOTIFICATIONS & ANNOUNCEMENTS */}
         {tab === 'notifications' && (
-          <div className="space-y-6 max-w-3xl">
-            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-              <h2 className="font-display text-xl font-bold text-[#0B1D3A]">Send Campus Notification</h2>
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  setErrorBanner('');
-                  setStatusBanner('');
-                  try {
-                    const count = await broadcastNotification(notifForm);
-                    setNotifForm({
-                      event_id: '',
-                      title_en: '',
-                      title_kn: '',
-                      title_hi: '',
-                      message_en: '',
-                      message_kn: '',
-                      message_hi: '',
-                    });
-                    setStatusBanner(
-                      count === 'all'
-                        ? 'Notification broadcast to all students.'
-                        : Number(count) > 0
-                        ? `Notification dispatched (${count} recipient record${count === 1 ? '' : 's'}).`
-                        : 'No confirmed registrants found for the selected event.'
-                    );
-                  } catch (err) {
-                    setErrorBanner(formatReadableError(err));
-                  }
-                }}
-                className="space-y-3"
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 max-w-2xl">
+            <h2 className="font-display text-xl font-bold text-[#0B1D3A]">Send Campus Notification</h2>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                await apiFetch('/api/admin/notifications/broadcast', {
+                  method: 'POST',
+                  body: JSON.stringify(notifForm),
+                });
+                setNotifForm({
+                  event_id: '',
+                  title_en: '',
+                  title_kn: '',
+                  title_hi: '',
+                  message_en: '',
+                  message_kn: '',
+                  message_hi: '',
+                });
+                setStatusBanner('Notification dispatched.');
+              }}
+              className="space-y-3"
+            >
+              <select
+                value={notifForm.event_id}
+                onChange={(e) => setNotifForm({ ...notifForm, event_id: e.target.value })}
+                className="w-full h-10 px-3 text-xs border border-slate-300 rounded-lg bg-white"
               >
-                <select
-                  value={notifForm.event_id}
-                  onChange={(e) => setNotifForm({ ...notifForm, event_id: e.target.value })}
-                  className="w-full h-10 px-3 text-xs border border-slate-300 rounded-lg bg-white"
-                >
-                  <option value="">All Students (Campus-Wide)</option>
-                  {events.map((ev) => (
-                    <option key={ev.id} value={ev.id}>
-                      Registrants of: {ev.title_en}
-                    </option>
-                  ))}
-                </select>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <input
-                    required
-                    placeholder="Title (EN)"
-                    value={notifForm.title_en}
-                    onChange={(e) => setNotifForm({ ...notifForm, title_en: e.target.value })}
-                    className="h-9 px-3 text-xs border border-slate-300 rounded-lg"
-                  />
-                  <input
-                    placeholder="ಶೀರ್ಷಿಕೆ (KN)"
-                    value={notifForm.title_kn}
-                    onChange={(e) => setNotifForm({ ...notifForm, title_kn: e.target.value })}
-                    className="h-9 px-3 text-xs border border-slate-300 rounded-lg"
-                  />
-                  <input
-                    placeholder="शीर्षक (HI)"
-                    value={notifForm.title_hi}
-                    onChange={(e) => setNotifForm({ ...notifForm, title_hi: e.target.value })}
-                    className="h-9 px-3 text-xs border border-slate-300 rounded-lg"
-                  />
-                </div>
-                <textarea
+                <option value="">All Students (Campus-Wide)</option>
+                {events.map((ev) => (
+                  <option key={ev.id} value={ev.id}>
+                    Registrants of: {ev.title_en}
+                  </option>
+                ))}
+              </select>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <input
                   required
-                  rows={3}
-                  placeholder="Message (EN)"
-                  value={notifForm.message_en}
-                  onChange={(e) => setNotifForm({ ...notifForm, message_en: e.target.value })}
-                  className="w-full p-3 text-xs border border-slate-300 rounded-lg"
+                  placeholder="Title (EN)"
+                  value={notifForm.title_en}
+                  onChange={(e) => setNotifForm({ ...notifForm, title_en: e.target.value })}
+                  className="h-9 px-3 text-xs border border-slate-300 rounded-lg"
                 />
-                <button
-                  type="submit"
-                  className="px-5 py-2.5 text-xs font-semibold rounded-lg bg-[#0B1D3A] text-white"
-                >
-                  Send Notification
-                </button>
-              </form>
-            </div>
-
-            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-              <h2 className="font-display text-lg font-bold text-[#0B1D3A]">
-                Publish Campus Notice Board Announcement
-              </h2>
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  setErrorBanner('');
-                  setStatusBanner('');
-                  try {
-                    await createAnnouncement(annForm);
-                    setAnnForm({ title_en: '', title_kn: '', title_hi: '', body_en: '', is_pinned: true });
-                    setStatusBanner('Announcement published on Campus Notice Board.');
-                    await onRefreshPublic();
-                  } catch (err) {
-                    setErrorBanner(formatReadableError(err));
-                  }
-                }}
-                className="space-y-3"
-              >
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <input
-                    required
-                    placeholder="Notice Title (EN)"
-                    value={annForm.title_en}
-                    onChange={(e) => setAnnForm({ ...annForm, title_en: e.target.value })}
-                    className="h-9 px-3 text-xs border border-slate-300 rounded-lg"
-                  />
-                  <input
-                    placeholder="ಶೀರ್ಷಿಕೆ (KN)"
-                    value={annForm.title_kn}
-                    onChange={(e) => setAnnForm({ ...annForm, title_kn: e.target.value })}
-                    className="h-9 px-3 text-xs border border-slate-300 rounded-lg"
-                  />
-                  <input
-                    placeholder="शीर्षक (HI)"
-                    value={annForm.title_hi}
-                    onChange={(e) => setAnnForm({ ...annForm, title_hi: e.target.value })}
-                    className="h-9 px-3 text-xs border border-slate-300 rounded-lg"
-                  />
-                </div>
-                <textarea
-                  required
-                  rows={2}
-                  placeholder="Announcement message (EN)"
-                  value={annForm.body_en}
-                  onChange={(e) => setAnnForm({ ...annForm, body_en: e.target.value })}
-                  className="w-full p-3 text-xs border border-slate-300 rounded-lg"
+                <input
+                  placeholder="ಶೀರ್ಷಿಕೆ (KN)"
+                  value={notifForm.title_kn}
+                  onChange={(e) => setNotifForm({ ...notifForm, title_kn: e.target.value })}
+                  className="h-9 px-3 text-xs border border-slate-300 rounded-lg"
                 />
-                <div className="flex items-center justify-between gap-3">
-                  <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={annForm.is_pinned}
-                      onChange={(e) => setAnnForm({ ...annForm, is_pinned: e.target.checked })}
-                    />
-                    <span>Pin to Home Notice Board</span>
-                  </label>
-                  <button
-                    type="submit"
-                    className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#D98A16] text-white"
-                  >
-                    Publish Notice
-                  </button>
-                </div>
-              </form>
-
-              {announcements.length > 0 && (
-                <div className="divide-y divide-slate-100 pt-2">
-                  {announcements.map((a) => (
-                    <div key={a.id} className="py-3 flex items-start justify-between gap-3">
-                      <div>
-                        <p className="text-xs font-bold text-[#0B1D3A]">
-                          {a.title_en} {a.is_pinned ? '· Pinned' : ''}
-                        </p>
-                        <p className="text-xs text-slate-600 mt-0.5">{a.body_en}</p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          setErrorBanner('');
-                          try {
-                            await deleteAnnouncement(a.id);
-                            setStatusBanner('Announcement deleted.');
-                            await onRefreshPublic();
-                          } catch (err) {
-                            setErrorBanner(formatReadableError(err));
-                          }
-                        }}
-                        className="text-xs font-semibold text-red-600 hover:underline shrink-0"
-                      >
-                        Delete
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
+                <input
+                  placeholder="शीर्षक (HI)"
+                  value={notifForm.title_hi}
+                  onChange={(e) => setNotifForm({ ...notifForm, title_hi: e.target.value })}
+                  className="h-9 px-3 text-xs border border-slate-300 rounded-lg"
+                />
+              </div>
+              <textarea
+                required
+                rows={3}
+                placeholder="Message (EN)"
+                value={notifForm.message_en}
+                onChange={(e) => setNotifForm({ ...notifForm, message_en: e.target.value })}
+                className="w-full p-3 text-xs border border-slate-300 rounded-lg"
+              />
+              <button type="submit" className="px-5 py-2.5 text-xs font-semibold rounded-lg bg-[#0B1D3A] text-white">
+                Send Notification
+              </button>
+            </form>
           </div>
         )}
 
@@ -1763,9 +1567,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     <p className="text-xs text-slate-700">
                       <strong>{f.overall_experience}:</strong> {f.comments}
                     </p>
-                    {f.suggestions && (
-                      <p className="text-xs text-slate-500">Suggestions: {f.suggestions}</p>
-                    )}
+                    {f.suggestions && <p className="text-xs text-slate-500">Suggestions: {f.suggestions}</p>}
                   </div>
                 ))}
               </div>
@@ -1784,11 +1586,17 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   setStatusBanner('');
                   try {
                     if (venueForm.id) {
-                      await updateVenue(venueForm.id, venueForm);
-                      setStatusBanner('Venue updated and saved permanently to cloud database.');
+                      await apiFetch(`/api/admin/venues/${venueForm.id}`, {
+                        method: 'PUT',
+                        body: JSON.stringify(venueForm),
+                      });
+                      setStatusBanner('Venue updated.');
                     } else {
-                      await createVenue(venueForm);
-                      setStatusBanner('New venue added and saved permanently to cloud database.');
+                      await apiFetch('/api/admin/venues', {
+                        method: 'POST',
+                        body: JSON.stringify(venueForm),
+                      });
+                      setStatusBanner('New venue added.');
                     }
                     setVenueForm({
                       id: null,
@@ -1808,7 +1616,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     });
                     await onRefreshPublic();
                   } catch (err) {
-                    setErrorBanner(formatReadableError(err));
+                    setErrorBanner(err instanceof Error ? err.message : 'Failed to save venue.');
                   }
                 }}
                 className="lg:col-span-3 bg-white border border-slate-200 rounded-xl p-6 space-y-4"
@@ -1847,9 +1655,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                      Venue Name (EN) *
-                    </label>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">Venue Name (EN) *</label>
                     <input
                       required
                       placeholder="e.g., Central Auditorium"
@@ -1859,9 +1665,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                      Building Name *
-                    </label>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">Building Name *</label>
                     <input
                       required
                       placeholder="e.g., Main Block"
@@ -1871,9 +1675,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                      Room / Hall
-                    </label>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">Room / Hall</label>
                     <input
                       placeholder="Optional (e.g., Hall A-101)"
                       value={venueForm.room_number}
@@ -1909,9 +1711,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                      Venue Type
-                    </label>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">Venue Type</label>
                     <select
                       value={venueForm.venue_type}
                       onChange={(e) => setVenueForm({ ...venueForm, venue_type: e.target.value })}
@@ -1935,10 +1735,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                       className="w-full h-9 px-3 text-xs border border-slate-300 rounded-lg tabular-nums"
                     />
                   </div>
-                  <button
-                    type="submit"
-                    className="h-9 px-4 text-xs font-semibold rounded-lg bg-[#0B1D3A] text-white hover:bg-[#162E54]"
-                  >
+                  <button type="submit" className="h-9 px-4 text-xs font-semibold rounded-lg bg-[#0B1D3A] text-white hover:bg-[#162E54]">
                     {venueForm.id ? 'Update Venue' : 'Add Venue'}
                   </button>
                 </div>
@@ -2020,12 +1817,8 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 <div
                   onClick={(e) => {
                     const rect = e.currentTarget.getBoundingClientRect();
-                    const x = Number(
-                      Math.max(4, Math.min(96, ((e.clientX - rect.left) / rect.width) * 100)).toFixed(1)
-                    );
-                    const y = Number(
-                      Math.max(6, Math.min(94, ((e.clientY - rect.top) / rect.height) * 100)).toFixed(1)
-                    );
+                    const x = Number(Math.max(4, Math.min(96, ((e.clientX - rect.left) / rect.width) * 100)).toFixed(1));
+                    const y = Number(Math.max(6, Math.min(94, ((e.clientY - rect.top) / rect.height) * 100)).toFixed(1));
                     setVenueForm((prev) => ({
                       ...prev,
                       map_x: x,
@@ -2074,68 +1867,61 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
             </div>
 
             <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100">
-              {venues.length === 0 ? (
-                <p className="p-6 text-center text-sm text-slate-500">
-                  No campus venues added yet. Fill in the form above to add a venue.
-                </p>
-              ) : (
-                venues.map((v) => (
-                  <div key={v.id} className="p-4 flex flex-wrap items-center justify-between gap-4">
-                    <div>
-                      <p className="font-semibold text-sm text-[#0B1D3A]">{v.name_en}</p>
-                      <p className="text-xs text-slate-600">
-                        {v.building_name} · {v.floor_number} · {v.room_number} (Cap: {v.capacity}) ·{' '}
-                        <span className="font-mono">
-                          ({v.map_x}%, {v.map_y}%)
-                        </span>
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setVenueForm({
-                            id: v.id,
-                            name_en: v.name_en,
-                            name_kn: v.name_kn,
-                            name_hi: v.name_hi,
-                            building_name: v.building_name,
-                            floor_number: v.floor_number,
-                            room_number: v.room_number,
-                            venue_type: v.venue_type,
-                            capacity: v.capacity,
-                            map_x: v.map_x,
-                            map_y: v.map_y,
-                            lat: v.lat ?? Number((12.82848 + (50 - v.map_y) * 0.000018).toFixed(6)),
-                            lng: v.lng ?? Number((77.58892 + (v.map_x - 50) * 0.000022).toFixed(6)),
-                            notes: v.notes,
-                          })
-                        }
-                        className="text-xs font-semibold text-[#B4690E] hover:underline"
-                      >
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          setErrorBanner('');
-                          setStatusBanner('');
-                          try {
-                            await deleteVenue(v.id);
-                            setStatusBanner('Venue deleted.');
-                            await onRefreshPublic();
-                          } catch (err) {
-                            setErrorBanner(formatReadableError(err));
-                          }
-                        }}
-                        className="text-xs font-semibold text-red-600 hover:underline"
-                      >
-                        Delete
-                      </button>
-                    </div>
+              {venues.map((v) => (
+                <div key={v.id} className="p-4 flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <p className="font-semibold text-sm text-[#0B1D3A]">{v.name_en}</p>
+                    <p className="text-xs text-slate-600">
+                      {v.building_name} · {v.floor_number} · {v.room_number} (Cap: {v.capacity}) ·{' '}
+                      <span className="font-mono">
+                        ({v.map_x}%, {v.map_y}%)
+                      </span>
+                    </p>
                   </div>
-                ))
-              )}
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setVenueForm({
+                          id: v.id,
+                          name_en: v.name_en,
+                          name_kn: v.name_kn,
+                          name_hi: v.name_hi,
+                          building_name: v.building_name,
+                          floor_number: v.floor_number,
+                          room_number: v.room_number,
+                          venue_type: v.venue_type,
+                          capacity: v.capacity,
+                          map_x: v.map_x,
+                          map_y: v.map_y,
+                          lat: v.lat ?? Number((12.82848 + (50 - v.map_y) * 0.000018).toFixed(6)),
+                          lng: v.lng ?? Number((77.58892 + (v.map_x - 50) * 0.000022).toFixed(6)),
+                          notes: v.notes,
+                        })
+                      }
+                      className="text-xs font-semibold text-[#B4690E] hover:underline"
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setErrorBanner('');
+                        try {
+                          await apiFetch(`/api/admin/venues/${v.id}`, { method: 'DELETE' });
+                          setStatusBanner('Venue deleted.');
+                          await onRefreshPublic();
+                        } catch (err) {
+                          setErrorBanner(err instanceof Error ? err.message : 'Cannot delete venue.');
+                        }
+                      }}
+                      className="text-xs font-semibold text-red-600 hover:underline"
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         )}
@@ -2171,7 +1957,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     onChange={async (e) => {
                       const f = e.target.files?.[0];
                       e.target.value = '';
-                      if (f) setLogoPreview(await compressImageFile(f));
+                      if (f) setLogoPreview(await readImageFile(f));
                     }}
                   />
                 </label>
@@ -2189,16 +1975,14 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
             </div>
 
             <div className="space-y-2">
-              <label className="block text-xs font-semibold text-[#0B1D3A]">
-                {t.admin.uploadCampusMap}
-              </label>
+              <label className="block text-xs font-semibold text-[#0B1D3A]">{t.admin.uploadCampusMap}</label>
               <input
                 type="file"
                 accept="image/*"
                 onChange={async (e) => {
                   const f = e.target.files?.[0];
                   e.target.value = '';
-                  if (f) setMapPreview(await compressImageFile(f));
+                  if (f) setMapPreview(await readImageFile(f));
                 }}
                 className="text-xs"
               />
@@ -2224,17 +2008,18 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 setErrorBanner('');
                 setStatusBanner('');
                 try {
-                  await saveSiteSettings({
-                    college_logo_data_url: logoPreview,
-                    campus_map_image_data_url: mapPreview,
-                    waitlist_claim_hours: waitlistHours,
+                  await apiFetch('/api/admin/settings', {
+                    method: 'PUT',
+                    body: JSON.stringify({
+                      college_logo_data_url: logoPreview,
+                      campus_map_image_data_url: mapPreview,
+                      waitlist_claim_hours: waitlistHours,
+                    }),
                   });
-                  setStatusBanner(
-                    'Settings saved to database and synchronized across header, tickets, and certificates.'
-                  );
+                  setStatusBanner('Settings saved and synchronized across navbar, tickets, and certificates.');
                   await onRefreshPublic();
                 } catch (err) {
-                  setErrorBanner(formatReadableError(err));
+                  setErrorBanner(err instanceof Error ? err.message : 'Failed to save settings.');
                 }
               }}
               className="px-5 py-2.5 text-xs font-semibold rounded-lg bg-[#0B1D3A] text-white hover:bg-[#162E54]"
@@ -2246,8 +2031,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
               <div>
                 <h3 className="text-sm font-bold text-[#0B1D3A]">Administrator Login Persistence</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Your administrator profile ({adminUser.email}) stays stored in the server database across logouts
-                  and restarts until you explicitly erase it.
+                  Your administrator profile stays stored across logouts and restarts until you explicitly erase it.
                 </p>
               </div>
               {!confirmEraseAccount ? (
@@ -2255,44 +2039,51 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   type="button"
                   onClick={() => {
                     setConfirmEraseAccount(true);
-                    setEraseAccountPassword('');
                     setEraseAccountError('');
                   }}
                   className="px-4 py-2 text-xs font-semibold rounded-lg border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 inline-flex items-center gap-1.5"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  Erase Administrator Profile &amp; Saved Login
+                  Erase Administrator Account &amp; Saved Login
                 </button>
               ) : (
-                <div className="p-4 rounded-lg bg-red-50 border border-red-200 space-y-3 max-w-md">
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setEraseAccountError('');
+                    setErasingAccount(true);
+                    try {
+                      await apiFetch('/api/auth/account', {
+                        method: 'DELETE',
+                        body: JSON.stringify({ password: eraseAccountPassword }),
+                      });
+                      clearSavedAdminAccount();
+                      await onAccountErased();
+                    } catch (err) {
+                      setEraseAccountError(err instanceof Error ? err.message : 'Unable to erase administrator account.');
+                    } finally {
+                      setErasingAccount(false);
+                    }
+                  }}
+                  className="p-4 rounded-lg bg-red-50 border border-red-200 space-y-3 max-w-md"
+                >
                   <p className="text-xs font-semibold text-red-800">
-                    Enter your current administrator password to permanently erase this administrator account from the database.
+                    Enter your administrator password to permanently erase this administrator account and saved login details.
                   </p>
+                  {eraseAccountError && <p className="text-xs text-red-700">{eraseAccountError}</p>}
                   <input
                     type="password"
+                    required
                     value={eraseAccountPassword}
                     onChange={(e) => setEraseAccountPassword(e.target.value)}
-                    placeholder="Current administrator password"
-                    className="w-full h-9 px-3 text-xs border border-red-200 rounded-md bg-white"
+                    placeholder="Enter current password"
+                    className="w-full h-9 px-3 text-xs border border-red-300 rounded-md bg-white"
                   />
-                  {eraseAccountError && <p className="text-xs text-red-700">{eraseAccountError}</p>}
                   <div className="flex items-center gap-2">
                     <button
-                      type="button"
-                      disabled={erasingAccount || !eraseAccountPassword}
-                      onClick={async () => {
-                        setEraseAccountError('');
-                        setErasingAccount(true);
-                        try {
-                          await eraseOwnAccount(eraseAccountPassword);
-                          await onAccountErased();
-                        } catch (err) {
-                          setEraseAccountError(formatReadableError(err));
-                        } finally {
-                          setErasingAccount(false);
-                        }
-                      }}
-                      className="px-3.5 py-1.5 text-xs font-semibold rounded-md bg-red-600 text-white hover:bg-red-700 disabled:opacity-50"
+                      type="submit"
+                      disabled={erasingAccount}
+                      className="px-3.5 py-1.5 text-xs font-semibold rounded-md bg-red-600 text-white hover:bg-red-700"
                     >
                       {erasingAccount ? t.common.loading : 'Confirm Erase'}
                     </button>
@@ -2308,7 +2099,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                       Cancel
                     </button>
                   </div>
-                </div>
+                </form>
               )}
             </div>
           </div>

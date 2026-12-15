@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { CheckCircle2, Home, Plus, QrCode, Trash2, X, XCircle } from 'lucide-react';
-import { formatReadableError, registerForEvent } from '../lib/api.ts';
+import { apiFetch } from '../lib/api.ts';
 import { getDict, pickLocalized, type LanguageCode } from '../i18n/index.ts';
 import type { CampusEvent, StudentRegistration, UserSession } from '../types.ts';
 
@@ -78,14 +78,59 @@ export const RegistrationModal: React.FC<RegistrationModalProps> = ({
     setError('');
     setSubmitting(true);
     try {
-      const fullReg = await registerForEvent(
-        event.id,
-        event.is_team_event ? { team_name: teamName, members } : undefined
-      );
+      const payload =
+        event.is_team_event === 1
+          ? { team_name: teamName, members }
+          : {};
+      const res = await apiFetch<{
+        registration: {
+          id: number;
+          registration_code: string;
+          qr_payload: string;
+          event_id: number;
+          team_id: number | null;
+          status: 'confirmed';
+        };
+      }>(`/api/student/events/${event.id}/register`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+
+      const fullReg: StudentRegistration = {
+        id: res.registration.id,
+        registration_code: res.registration.registration_code,
+        event_id: event.id,
+        student_id: student.id,
+        team_id: res.registration.team_id,
+        team_name: event.is_team_event === 1 ? teamName.trim() : null,
+        qr_payload: res.registration.qr_payload,
+        status: 'confirmed',
+        registered_at: new Date().toISOString(),
+        title_en: event.title_en,
+        title_kn: event.title_kn,
+        title_hi: event.title_hi,
+        event_date: event.event_date,
+        start_time: event.start_time,
+        end_time: event.end_time,
+        event_status: event.status,
+        is_team_event: event.is_team_event,
+        category_name_en: event.category_name_en,
+        category_name_kn: event.category_name_kn,
+        category_name_hi: event.category_name_hi,
+        venue_name_en: event.venue_name_en,
+        venue_name_kn: event.venue_name_kn,
+        venue_name_hi: event.venue_name_hi,
+        building_name: event.building_name,
+        floor_number: event.floor_number,
+        room_number: event.room_number,
+        attendance_marked_at: null,
+        certificate_code: null,
+        certificate_issued_at: null,
+      };
       setCreatedReg(fullReg);
       await onSuccess();
     } catch (err) {
-      setError(formatReadableError(err, t.common.errorGeneric));
+      setError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
       setSubmitting(false);
     }
@@ -229,7 +274,7 @@ export const RegistrationModal: React.FC<RegistrationModalProps> = ({
             </div>
 
             {/* Team Registration Form */}
-            {event.is_team_event && (
+            {event.is_team_event === 1 && (
               <div className="space-y-3 pt-2 border-t border-slate-200">
                 <div className="flex items-center justify-between">
                   <p className="text-xs font-semibold text-[#0B1D3A]">

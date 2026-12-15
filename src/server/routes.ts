@@ -3,26 +3,22 @@ import type { Express, Request, Response } from 'express';
 import { db } from './db.ts';
 import {
   clearSessionCookie,
-  createServerSession,
   extractSession,
-  getSigningSecret,
   hashPassword,
-  isOriginAllowed,
   requireAdmin,
   requireAuth,
   requireStudent,
-  revokeAllUserSessions,
-  revokeSessionFromRequest,
   safeEqualStrings,
   setSessionCookie,
-  validateStrongPassword,
+  signBackupPayload,
+  signSessionToken,
+  verifyBackupSignature,
   verifyCsrfForCookieMutations,
   verifyPassword,
   type AuthRequest,
 } from './auth.ts';
-import { isMailerConfigured, sendPasswordResetEmail } from './mailer.ts';
 
-const QR_HMAC_KEY = getSigningSecret();
+const QR_HMAC_KEY = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 function signQrPayload(regCode: string, eventId: number, studentId: number, usn: string): string {
   const base = `${regCode}|${eventId}|${studentId}|${usn}`;
@@ -86,10 +82,6 @@ function getTodayIsoDate(): string {
 export function registerApiRoutes(app: Express): void {
   app.use('/api', verifyCsrfForCookieMutations);
 
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, service: 'amc-campus-hub' });
-  });
-
   // ==========================================
   // PUBLIC BOOTSTRAP & VERIFICATION
   // ==========================================
@@ -98,14 +90,9 @@ export function registerApiRoutes(app: Express): void {
       const settings = getSettingsMap();
       const categories = db.prepare('SELECT * FROM event_categories ORDER BY id ASC').all();
       const venues = db.prepare('SELECT * FROM venues ORDER BY id ASC').all();
-      const announcementsRaw = db
+      const announcements = db
         .prepare('SELECT * FROM announcements ORDER BY is_pinned DESC, published_at DESC')
-        .all() as Array<Record<string, unknown>>;
-      const announcements = announcementsRaw.map((a) => ({
-        ...a,
-        is_pinned: Boolean(a.is_pinned),
-      }));
-
+        .all();
       const eventsRaw = db
         .prepare(`
           SELECT
@@ -136,8 +123,6 @@ export function registerApiRoutes(app: Express): void {
         const deadline = String(ev.registration_deadline);
         return {
           ...ev,
-          is_team_event: Boolean(ev.is_team_event),
-          is_featured: Boolean(ev.is_featured),
           available_seats: availableSeats,
           is_full: availableSeats <= 0,
           is_deadline_passed: deadline < today,
@@ -145,6 +130,33 @@ export function registerApiRoutes(app: Express): void {
       });
 
       const adminCount = (db.prepare('SELECT COUNT(*) AS c FROM admins').get() as { c: number }).c;
+      const rawEventsForBackup = db.prepare('SELECT * FROM events ORDER BY id ASC').all() as Array<
+        Record<string, unknown>
+      >;
+      const rawSettingsForBackup = db
+        .prepare("SELECT key, value FROM site_settings WHERE key != 'needs_admin_restore'")
+        .all() as Array<{ key: string; value: string }>;
+      const hasUserData =
+        venues.length > 0 ||
+        rawEventsForBackup.length > 0 ||
+        announcements.length > 0 ||
+        Boolean(settings.college_logo_data_url) ||
+        Boolean(settings.campus_map_image_data_url) ||
+        (settings.waitlist_claim_hours !== undefined && settings.waitlist_claim_hours !== '12');
+
+      const backupPayloadObj = {
+        venues,
+        events: rawEventsForBackup,
+        announcements,
+        site_settings: rawSettingsForBackup,
+      };
+      const payloadJson = JSON.stringify(backupPayloadObj);
+      const publicBackup = {
+        payloadJson,
+        sig: signBackupPayload(payloadJson),
+        updatedAt: new Date().toISOString(),
+        hasUserData,
+      };
 
       res.json({
         settings,
@@ -153,10 +165,53 @@ export function registerApiRoutes(app: Express): void {
         announcements,
         events,
         hasClaimedAdmin: adminCount > 0,
+        publicBackup,
       });
     } catch (error) {
       console.error('Bootstrap error:', error);
       res.status(500).json({ error: 'Failed to load campus hub data.' });
+    }
+  });
+
+  app.post('/api/public/restore-backup', (req: Request, res: Response) => {
+    try {
+      const { payloadJson, sig } = req.body as { payloadJson?: string; sig?: string };
+      if (typeof payloadJson !== 'string' || typeof sig !== 'string' || !verifyBackupSignature(payloadJson, sig)) {
+        res.status(403).json({ error: 'Invalid or tampered campus backup signature.' });
+        return;
+      }
+
+      const adminCount = (db.prepare('SELECT COUNT(*) AS c FROM admins').get() as { c: number }).c;
+      const venueCount = (db.prepare('SELECT COUNT(*) AS c FROM venues').get() as { c: number }).c;
+      const eventCount = (db.prepare('SELECT COUNT(*) AS c FROM events').get() as { c: number }).c;
+      const annCount = (db.prepare('SELECT COUNT(*) AS c FROM announcements').get() as { c: number }).c;
+
+      if (adminCount > 0 || venueCount > 0 || eventCount > 0 || annCount > 0) {
+        res.json({ restored: false, reason: 'already_populated' });
+        return;
+      }
+
+      const parsed = JSON.parse(payloadJson) as {
+        venues?: Array<Record<string, unknown>>;
+        events?: Array<Record<string, unknown>>;
+        announcements?: Array<Record<string, unknown>>;
+        site_settings?: Array<{ key: string; value: string }>;
+      };
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        restorePublicTables(parsed);
+        db.prepare("INSERT OR REPLACE INTO site_settings (key, value) VALUES ('needs_admin_restore', '1')").run();
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+
+      res.json({ restored: true });
+    } catch (error) {
+      console.error('Public restore backup error:', error);
+      res.status(500).json({ error: 'Failed to restore campus data.' });
     }
   });
 
@@ -218,7 +273,7 @@ export function registerApiRoutes(app: Express): void {
         res.json({ user: null });
         return;
       }
-      res.json({ user: { ...student, is_active: true, role: 'student' } });
+      res.json({ user: { ...student, role: 'student' } });
       return;
     }
     if (session.role === 'admin') {
@@ -276,9 +331,8 @@ export function registerApiRoutes(app: Express): void {
         res.status(400).json({ error: 'Enter a valid email address.' });
         return;
       }
-      const passwordError = validateStrongPassword(cleanPassword);
-      if (passwordError) {
-        res.status(400).json({ error: passwordError });
+      if (cleanPassword.length < 6) {
+        res.status(400).json({ error: 'Password must be at least 6 characters.' });
         return;
       }
       if (cleanPassword !== cleanConfirm) {
@@ -287,11 +341,11 @@ export function registerApiRoutes(app: Express): void {
       }
 
       const existing = db
-        .prepare('SELECT id, usn, email FROM students WHERE UPPER(usn) = ? OR LOWER(email) = ?')
+        .prepare('SELECT id, usn, email FROM students WHERE usn = ? OR email = ?')
         .get(cleanUsn, cleanEmail) as { id: number; usn: string; email: string } | undefined;
 
       if (existing) {
-        if (existing.usn.toUpperCase() === cleanUsn) {
+        if (existing.usn === cleanUsn) {
           res.status(409).json({ error: 'An account with this USN is already registered.' });
           return;
         }
@@ -321,10 +375,32 @@ export function registerApiRoutes(app: Express): void {
         `${cleanName} (${cleanUsn}) के लिए खाता बनाया गया है। आगामी कार्यक्रमों की खोज करें।`
       );
 
+      const token = signSessionToken({ id: newId, role: 'student', email: cleanEmail, usn: cleanUsn });
+      setSessionCookie(req, res, token);
+
       res.status(201).json({
-        ok: true,
-        usn: cleanUsn,
-        message: 'Registration successful! Please sign in with your Student USN and password.',
+        token,
+        recoveryProfile: {
+          full_name: cleanName,
+          usn: cleanUsn,
+          department: cleanDept,
+          year: numYear,
+          section: cleanSection,
+          email: cleanEmail,
+          preferred_lang: lang,
+          password_hash: passwordHash,
+        },
+        user: {
+          id: newId,
+          full_name: cleanName,
+          usn: cleanUsn,
+          department: cleanDept,
+          year: numYear,
+          section: cleanSection,
+          email: cleanEmail,
+          preferred_lang: lang,
+          role: 'student',
+        },
       });
     } catch (error) {
       console.error('Student signup error:', error);
@@ -334,22 +410,57 @@ export function registerApiRoutes(app: Express): void {
 
   app.post('/api/auth/student/login', (req: Request, res: Response) => {
     try {
-      const { usn, email, password, remember_me, preferred_lang } = req.body as Record<string, unknown>;
-      const rawIdentifier = String(usn || email || '').trim();
+      const { email, password, preferred_lang, recoveryProfile } = req.body as Record<string, unknown>;
+      const identifier = String(email || '').trim().toLowerCase();
       const rawPass = String(password || '');
-      const rememberMe = Boolean(remember_me);
 
-      if (!rawIdentifier || !rawPass) {
-        res.status(400).json({ error: 'Student USN and password are required.' });
+      if (!identifier || !rawPass) {
+        res.status(400).json({ error: 'Email and password are required.' });
         return;
       }
 
-      const student = db
-        .prepare('SELECT * FROM students WHERE UPPER(usn) = ? OR LOWER(email) = ?')
-        .get(rawIdentifier.toUpperCase(), rawIdentifier.toLowerCase()) as Record<string, unknown> | undefined;
+      let student = db
+        .prepare('SELECT * FROM students WHERE LOWER(email) = ? OR UPPER(usn) = ?')
+        .get(identifier, identifier.toUpperCase()) as Record<string, unknown> | undefined;
+
+      // If container restarted and local SQLite lost the student record, restore it only if
+      // the saved salted scrypt hash matches the entered password.
+      if (!student && recoveryProfile && typeof recoveryProfile === 'object') {
+        const rp = recoveryProfile as Record<string, unknown>;
+        const rpEmail = String(rp.email || '').trim().toLowerCase();
+        const rpUsn = String(rp.usn || '').trim().toUpperCase();
+        const rpName = String(rp.full_name || '').trim();
+        const rpDept = String(rp.department || '').trim();
+        const rpYear = Number(rp.year);
+        const rpSection = String(rp.section || '').trim().toUpperCase();
+        const rpHash = String(rp.password_hash || '');
+        const rpLang = ['en', 'kn', 'hi'].includes(String(rp.preferred_lang)) ? String(rp.preferred_lang) : 'en';
+
+        const matchesIdentifier = rpEmail === identifier || rpUsn === identifier.toUpperCase();
+        if (
+          matchesIdentifier &&
+          rpName.length >= 2 &&
+          /^[A-Z0-9]{6,15}$/.test(rpUsn) &&
+          /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rpEmail) &&
+          rpDept &&
+          rpSection &&
+          [1, 2, 3, 4].includes(rpYear) &&
+          rpHash.includes(':') &&
+          verifyPassword(rawPass, rpHash)
+        ) {
+          db.prepare(`
+            INSERT OR IGNORE INTO students (full_name, usn, department, year, section, email, password_hash, preferred_lang)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(rpName, rpUsn, rpDept, rpYear, rpSection, rpEmail, rpHash, rpLang);
+
+          student = db
+            .prepare('SELECT * FROM students WHERE LOWER(email) = ? OR UPPER(usn) = ?')
+            .get(identifier, identifier.toUpperCase()) as Record<string, unknown> | undefined;
+        }
+      }
 
       if (!student || !verifyPassword(rawPass, String(student.password_hash))) {
-        res.status(401).json({ error: 'Invalid Student USN or password.' });
+        res.status(401).json({ error: 'Invalid email or password.' });
         return;
       }
       if (Number(student.is_active) !== 1) {
@@ -365,19 +476,26 @@ export function registerApiRoutes(app: Express): void {
         db.prepare('UPDATE students SET preferred_lang = ? WHERE id = ?').run(String(preferred_lang), student.id as number);
       }
 
-      const token = createServerSession(
-        {
-          id: Number(student.id),
-          role: 'student',
-          email: String(student.email),
-          usn: String(student.usn),
-        },
-        rememberMe
-      );
-      setSessionCookie(req, res, token, rememberMe);
+      const token = signSessionToken({
+        id: Number(student.id),
+        role: 'student',
+        email: String(student.email),
+        usn: String(student.usn),
+      });
+      setSessionCookie(req, res, token);
 
       res.json({
         token,
+        recoveryProfile: {
+          full_name: String(student.full_name),
+          usn: String(student.usn),
+          department: String(student.department),
+          year: Number(student.year),
+          section: String(student.section),
+          email: String(student.email),
+          preferred_lang: activeLang,
+          password_hash: String(student.password_hash),
+        },
         user: {
           id: Number(student.id),
           full_name: student.full_name,
@@ -387,7 +505,6 @@ export function registerApiRoutes(app: Express): void {
           section: student.section,
           email: student.email,
           preferred_lang: activeLang,
-          is_active: true,
           role: 'student',
         },
       });
@@ -397,77 +514,21 @@ export function registerApiRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/auth/student/forgot-password', async (req: Request, res: Response) => {
+  app.post('/api/auth/student/forgot-password', (req: Request, res: Response) => {
     try {
       const { email, usn } = req.body as Record<string, unknown>;
       const cleanEmail = String(email || '').trim().toLowerCase();
       const cleanUsn = String(usn || '').trim().toUpperCase();
-      if (!cleanUsn || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-        res.status(400).json({ error: 'Registered USN and valid email address are required.' });
+      if (!cleanEmail || !cleanUsn) {
+        res.status(400).json({ error: 'Registered email and USN are required.' });
         return;
       }
-
-      const student = db
-        .prepare('SELECT id, full_name, usn, email, is_active FROM students WHERE UPPER(usn) = ? AND LOWER(email) = ?')
-        .get(cleanUsn, cleanEmail) as
-        | { id: number; full_name: string; usn: string; email: string; is_active: number }
-        | undefined;
-
-      let emailSent = false;
-      if (student && Number(student.is_active) === 1) {
-        const rawToken = crypto.randomBytes(24).toString('hex');
-        const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
-        const expiresAt = Date.now() + 15 * 60 * 1000; // 15 minutes
-
-        db.exec('BEGIN IMMEDIATE');
-        try {
-          db.prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE student_id = ? AND used_at IS NULL").run(
-            student.id
-          );
-          db.prepare(
-            'INSERT INTO password_reset_tokens (student_id, token_hash, expires_at) VALUES (?, ?, ?)'
-          ).run(student.id, tokenHash, expiresAt);
-          db.prepare('UPDATE students SET password_reset_requested = 1 WHERE id = ?').run(student.id);
-          db.exec('COMMIT');
-        } catch (err) {
-          db.exec('ROLLBACK');
-          throw err;
-        }
-
-        const originHeader = req.headers.origin;
-        const host = (req.headers['x-forwarded-host'] as string) || req.headers.host;
-        const proto = req.secure || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
-        const fallbackBase = host ? `${proto}://${host}` : 'http://localhost:3000';
-        const resetBaseUrl = (
-          process.env.FRONTEND_URL ||
-          (originHeader && isOriginAllowed(req, originHeader) ? originHeader : '') ||
-          process.env.APP_URL ||
-          fallbackBase
-        ).replace(/\/+$/, '');
-        const resetUrl = `${resetBaseUrl}/?reset_token=${encodeURIComponent(rawToken)}`;
-
-        if (isMailerConfigured()) {
-          try {
-            const mailRes = await sendPasswordResetEmail({
-              toEmail: student.email,
-              studentName: student.full_name,
-              usn: student.usn,
-              resetToken: rawToken,
-              resetUrl,
-            });
-            emailSent = mailRes.sent;
-          } catch (mailError) {
-            console.error('Password reset email dispatch error:', mailError);
-          }
-        }
-      }
-
+      db.prepare('UPDATE students SET password_reset_requested = 1 WHERE LOWER(email) = ? AND UPPER(usn) = ?').run(
+        cleanEmail,
+        cleanUsn
+      );
       res.json({
-        ok: true,
-        emailSent,
-        message: emailSent
-          ? 'If a matching student account exists, a 15-minute password reset link has been sent to your registered email address.'
-          : 'If matching student records exist, your password reset request has been logged for email verification / AMC Campus Hub Administrator assistance.',
+        message: 'If matching student records exist, your password reset request has been forwarded to the AMC Campus Hub Administrator.',
       });
     } catch (error) {
       console.error('Forgot password error:', error);
@@ -475,92 +536,21 @@ export function registerApiRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/auth/student/reset-password', (req: Request, res: Response) => {
-    try {
-      const { token, new_password, confirm_password } = req.body as Record<string, unknown>;
-      const cleanToken = String(token || '').trim();
-      const rawNewPass = String(new_password || '');
-      const rawConfirm = String(confirm_password || '');
-
-      if (!cleanToken || cleanToken.length < 16) {
-        res.status(400).json({ error: 'A valid password reset token is required.' });
-        return;
-      }
-      const passwordError = validateStrongPassword(rawNewPass);
-      if (passwordError) {
-        res.status(400).json({ error: passwordError });
-        return;
-      }
-      if (rawNewPass !== rawConfirm) {
-        res.status(400).json({ error: 'Passwords do not match.' });
-        return;
-      }
-
-      const tokenHash = crypto.createHash('sha256').update(cleanToken).digest('hex');
-      const tokenRow = db
-        .prepare('SELECT id, student_id, expires_at, used_at FROM password_reset_tokens WHERE token_hash = ?')
-        .get(tokenHash) as
-        | { id: number; student_id: number; expires_at: number; used_at: string | null }
-        | undefined;
-
-      if (!tokenRow || tokenRow.used_at !== null) {
-        res.status(400).json({ error: 'Invalid or already used password reset token.' });
-        return;
-      }
-      if (Number(tokenRow.expires_at) < Date.now()) {
-        res.status(410).json({ error: 'This password reset link has expired. Please request a new reset link.' });
-        return;
-      }
-
-      const passwordHash = hashPassword(rawNewPass);
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        db.prepare('UPDATE students SET password_hash = ?, password_reset_requested = 0 WHERE id = ?').run(
-          passwordHash,
-          tokenRow.student_id
-        );
-        db.prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE id = ?").run(tokenRow.id);
-        revokeAllUserSessions(tokenRow.student_id, 'student');
-        db.exec('COMMIT');
-      } catch (err) {
-        db.exec('ROLLBACK');
-        throw err;
-      }
-
-      res.json({
-        ok: true,
-        message: 'Your password has been reset successfully. Please log in with your new password.',
-      });
-    } catch (error) {
-      console.error('Reset password error:', error);
-      res.status(500).json({ error: 'Failed to reset password.' });
-    }
-  });
-
   app.get('/api/auth/admin/status', (_req: Request, res: Response) => {
     res.set('Cache-Control', 'no-store');
     const count = (db.prepare('SELECT COUNT(*) AS c FROM admins').get() as { c: number }).c;
-    res.json({ hasClaimedAdmin: count > 0 });
+    res.json({ hasClaimedAdmin: count > 0, hasEnvPasscode: false });
   });
 
   app.post('/api/auth/admin/claim', (req: Request, res: Response) => {
     try {
-      const { full_name, email, password, confirm_password } = req.body as Record<string, unknown>;
+      const { full_name, email, password } = req.body as Record<string, unknown>;
       const cleanName = String(full_name || '').trim();
       const cleanEmail = String(email || '').trim().toLowerCase();
       const rawPass = String(password || '');
 
-      if (!cleanName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-        res.status(400).json({ error: 'Valid name and email address are required.' });
-        return;
-      }
-      const passwordError = validateStrongPassword(rawPass);
-      if (passwordError) {
-        res.status(400).json({ error: passwordError });
-        return;
-      }
-      if (confirm_password !== undefined && String(confirm_password) !== rawPass) {
-        res.status(400).json({ error: 'Passwords do not match.' });
+      if (!cleanName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || rawPass.length < 6) {
+        res.status(400).json({ error: 'Valid name, email, and password (min 6 characters) are required.' });
         return;
       }
 
@@ -579,10 +569,16 @@ export function registerApiRoutes(app: Express): void {
         const adminId = Number(result.lastInsertRowid);
         db.exec('COMMIT');
 
-        const token = createServerSession({ id: adminId, role: 'admin', email: cleanEmail }, true);
-        setSessionCookie(req, res, token, true);
+        const token = signSessionToken({ id: adminId, role: 'admin', email: cleanEmail });
+        setSessionCookie(req, res, token);
         res.status(201).json({
           token,
+          recoveryProfile: {
+            full_name: cleanName,
+            email: cleanEmail,
+            admin_role: 'super_admin',
+            password_hash: hash,
+          },
           user: { id: adminId, full_name: cleanName, email: cleanEmail, role: 'admin', admin_role: 'super_admin' },
         });
       } catch (err) {
@@ -597,7 +593,7 @@ export function registerApiRoutes(app: Express): void {
 
   app.post('/api/auth/admin/login', (req: Request, res: Response) => {
     try {
-      const { email, password } = req.body as Record<string, unknown>;
+      const { email, password, recoveryProfile } = req.body as Record<string, unknown>;
       const cleanEmail = String(email || '').trim().toLowerCase();
       const rawPass = String(password || '');
 
@@ -606,7 +602,41 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      const adminCount = (db.prepare('SELECT COUNT(*) AS c FROM admins').get() as { c: number }).c;
+      let adminCount = (db.prepare('SELECT COUNT(*) AS c FROM admins').get() as { c: number }).c;
+      if (adminCount === 0 && recoveryProfile && typeof recoveryProfile === 'object') {
+        const rp = recoveryProfile as Record<string, unknown>;
+        const rpName = String(rp.full_name || '').trim();
+        const rpEmail = String(rp.email || '').trim().toLowerCase();
+        const rpRole = String(rp.admin_role || 'super_admin').trim() || 'super_admin';
+        const rpHash = String(rp.password_hash || '');
+
+        if (
+          rpName &&
+          rpEmail === cleanEmail &&
+          /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rpEmail) &&
+          rpHash.includes(':') &&
+          verifyPassword(rawPass, rpHash)
+        ) {
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            const freshCount = (db.prepare('SELECT COUNT(*) AS c FROM admins').get() as { c: number }).c;
+            if (freshCount === 0) {
+              db.prepare('INSERT INTO admins (full_name, email, role, password_hash) VALUES (?, ?, ?, ?)').run(
+                rpName,
+                rpEmail,
+                rpRole,
+                rpHash
+              );
+            }
+            db.exec('COMMIT');
+          } catch (err) {
+            db.exec('ROLLBACK');
+            throw err;
+          }
+          adminCount = (db.prepare('SELECT COUNT(*) AS c FROM admins').get() as { c: number }).c;
+        }
+      }
+
       if (adminCount === 0) {
         res.status(404).json({ error: 'No administrator account exists yet. Please create the administrator account first.' });
         return;
@@ -621,10 +651,16 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      const token = createServerSession({ id: Number(admin.id), role: 'admin', email: String(admin.email) }, true);
-      setSessionCookie(req, res, token, true);
+      const token = signSessionToken({ id: Number(admin.id), role: 'admin', email: String(admin.email) });
+      setSessionCookie(req, res, token);
       res.json({
         token,
+        recoveryProfile: {
+          full_name: String(admin.full_name),
+          email: String(admin.email),
+          admin_role: String(admin.role),
+          password_hash: String(admin.password_hash),
+        },
         user: {
           id: Number(admin.id),
           full_name: admin.full_name,
@@ -640,7 +676,6 @@ export function registerApiRoutes(app: Express): void {
   });
 
   app.post('/api/auth/logout', (req: Request, res: Response) => {
-    revokeSessionFromRequest(req);
     clearSessionCookie(req, res);
     res.json({ ok: true });
   });
@@ -671,7 +706,6 @@ export function registerApiRoutes(app: Express): void {
           `).run(student.id);
           db.prepare('DELETE FROM teams WHERE leader_student_id = ?').run(student.id);
           db.prepare('DELETE FROM students WHERE id = ?').run(student.id);
-          revokeAllUserSessions(student.id, 'student');
           db.exec('COMMIT');
         } catch (err) {
           db.exec('ROLLBACK');
@@ -694,7 +728,6 @@ export function registerApiRoutes(app: Express): void {
         try {
           db.prepare('UPDATE attendance SET marked_by_admin_id = NULL WHERE marked_by_admin_id = ?').run(admin.id);
           db.prepare('DELETE FROM admins WHERE id = ?').run(admin.id);
-          revokeAllUserSessions(admin.id, 'admin');
           db.exec('COMMIT');
         } catch (err) {
           db.exec('ROLLBACK');
@@ -723,57 +756,6 @@ export function registerApiRoutes(app: Express): void {
   // ==========================================
   // STUDENT ROUTES
   // ==========================================
-  app.put('/api/student/profile', requireStudent, (req: AuthRequest, res: Response) => {
-    try {
-      const studentId = req.session!.id;
-      const { full_name, usn, department, year, section, preferred_lang } = req.body as Record<string, unknown>;
-      const cleanName = String(full_name || '').trim();
-      const cleanUsn = String(usn || '').trim().toUpperCase();
-      const cleanDept = String(department || '').trim();
-      const numYear = Number(year);
-      const cleanSection = String(section || '').trim().toUpperCase();
-      const lang = ['en', 'kn', 'hi'].includes(String(preferred_lang)) ? String(preferred_lang) : 'en';
-
-      if (!cleanName || cleanName.length < 2) {
-        res.status(400).json({ error: 'Full name is required.' });
-        return;
-      }
-      if (!/^[A-Z0-9]{6,15}$/.test(cleanUsn)) {
-        res.status(400).json({ error: 'Enter a valid alphanumeric USN (6 to 15 characters).' });
-        return;
-      }
-      if (!cleanDept || !cleanSection || ![1, 2, 3, 4].includes(numYear)) {
-        res.status(400).json({ error: 'Valid department, year (1-4), and section are required.' });
-        return;
-      }
-
-      const duplicateUsn = db
-        .prepare('SELECT id FROM students WHERE UPPER(usn) = ? AND id != ?')
-        .get(cleanUsn, studentId);
-      if (duplicateUsn) {
-        res.status(409).json({ error: 'Another student account already uses this USN.' });
-        return;
-      }
-
-      db.prepare(`
-        UPDATE students
-        SET full_name = ?, usn = ?, department = ?, year = ?, section = ?, preferred_lang = ?
-        WHERE id = ?
-      `).run(cleanName, cleanUsn, cleanDept, numYear, cleanSection, lang, studentId);
-
-      const updated = db
-        .prepare(
-          'SELECT id, full_name, usn, department, year, section, email, preferred_lang, is_active FROM students WHERE id = ?'
-        )
-        .get(studentId) as Record<string, unknown>;
-
-      res.json({ user: { ...updated, is_active: Boolean(updated.is_active), role: 'student' } });
-    } catch (error) {
-      console.error('Update student profile error:', error);
-      res.status(500).json({ error: 'Failed to update student profile.' });
-    }
-  });
-
   app.get('/api/student/dashboard', requireStudent, (req: AuthRequest, res: Response) => {
     try {
       const studentId = req.session!.id;
@@ -781,7 +763,6 @@ export function registerApiRoutes(app: Express): void {
         .prepare(`
           SELECT
             r.*,
-            s.full_name AS student_name, s.usn AS student_usn, s.department AS student_department,
             e.title_en, e.title_kn, e.title_hi,
             e.event_date, e.start_time, e.end_time, e.status AS event_status, e.is_team_event,
             c.name_en AS category_name_en, c.name_kn AS category_name_kn, c.name_hi AS category_name_hi,
@@ -791,7 +772,6 @@ export function registerApiRoutes(app: Express): void {
             a.marked_at AS attendance_marked_at,
             cert.certificate_code, cert.issued_at AS certificate_issued_at
           FROM registrations r
-          JOIN students s ON r.student_id = s.id
           JOIN events e ON r.event_id = e.id
           JOIN event_categories c ON e.category_id = c.id
           JOIN venues v ON e.venue_id = v.id
@@ -804,18 +784,10 @@ export function registerApiRoutes(app: Express): void {
         .all(studentId) as Array<Record<string, unknown>>;
 
       const teamMembersStmt = db.prepare('SELECT member_name, member_usn, is_leader FROM team_members WHERE team_id = ?');
-      const enrichedRegistrations = registrations.map((r) => {
-        const membersRaw = r.team_id ? (teamMembersStmt.all(Number(r.team_id)) as Array<Record<string, unknown>>) : [];
-        return {
-          ...r,
-          is_team_event: Boolean(r.is_team_event),
-          team_members: membersRaw.map((m) => ({
-            member_name: String(m.member_name),
-            member_usn: String(m.member_usn),
-            is_leader: Boolean(m.is_leader),
-          })),
-        };
-      });
+      const enrichedRegistrations = registrations.map((r) => ({
+        ...r,
+        team_members: r.team_id ? teamMembersStmt.all(Number(r.team_id)) : [],
+      }));
 
       const waitingList = db
         .prepare(`
@@ -829,18 +801,14 @@ export function registerApiRoutes(app: Express): void {
         `)
         .all(studentId);
 
-      const notificationsRaw = db
+      const notifications = db
         .prepare(`
           SELECT * FROM notifications
           WHERE student_id = ? OR student_id IS NULL
           ORDER BY created_at DESC
           LIMIT 50
         `)
-        .all(studentId) as Array<Record<string, unknown>>;
-      const notifications = notificationsRaw.map((n) => ({
-        ...n,
-        is_read: Boolean(n.is_read),
-      }));
+        .all(studentId);
 
       const certificates = db
         .prepare(`
@@ -1017,47 +985,15 @@ export function registerApiRoutes(app: Express): void {
         `${event.title_hi} (${event.event_date}) के लिए पंजीकरण ${regCode} की पुष्टि हो गई है।`
       );
 
-      const newRegId = Number(regRes.lastInsertRowid);
-      const joinedReg = db
-        .prepare(`
-          SELECT
-            r.*,
-            s.full_name AS student_name, s.usn AS student_usn, s.department AS student_department,
-            e.title_en, e.title_kn, e.title_hi,
-            e.event_date, e.start_time, e.end_time, e.status AS event_status, e.is_team_event,
-            c.name_en AS category_name_en, c.name_kn AS category_name_kn, c.name_hi AS category_name_hi,
-            v.name_en AS venue_name_en, v.name_kn AS venue_name_kn, v.name_hi AS venue_name_hi,
-            v.building_name, v.floor_number, v.room_number,
-            t.team_name,
-            NULL AS attendance_marked_at,
-            NULL AS certificate_code,
-            NULL AS certificate_issued_at
-          FROM registrations r
-          JOIN students s ON r.student_id = s.id
-          JOIN events e ON r.event_id = e.id
-          JOIN event_categories c ON e.category_id = c.id
-          JOIN venues v ON e.venue_id = v.id
-          LEFT JOIN teams t ON r.team_id = t.id
-          WHERE r.id = ?
-        `)
-        .get(newRegId) as Record<string, unknown>;
-
-      const membersRaw = teamId
-        ? (db.prepare('SELECT member_name, member_usn, is_leader FROM team_members WHERE team_id = ?').all(teamId) as Array<
-            Record<string, unknown>
-          >)
-        : [];
-
       db.exec('COMMIT');
       res.status(201).json({
         registration: {
-          ...joinedReg,
-          is_team_event: Boolean(joinedReg.is_team_event),
-          team_members: membersRaw.map((m) => ({
-            member_name: String(m.member_name),
-            member_usn: String(m.member_usn),
-            is_leader: Boolean(m.is_leader),
-          })),
+          id: Number(regRes.lastInsertRowid),
+          registration_code: regCode,
+          qr_payload: qrPayload,
+          event_id: eventId,
+          team_id: teamId,
+          status: 'confirmed',
         },
       });
     } catch (error) {
@@ -1339,16 +1275,11 @@ export function registerApiRoutes(app: Express): void {
       ).c;
       const totalCertificates = (db.prepare('SELECT COUNT(*) AS c FROM certificates').get() as { c: number }).c;
 
-      const studentsRaw = db
+      const students = db
         .prepare(
-          'SELECT id, full_name, usn, department, year, section, email, preferred_lang, is_active, password_reset_requested, created_at FROM students ORDER BY password_reset_requested DESC, created_at DESC'
+          'SELECT id, full_name, usn, department, year, section, email, preferred_lang, is_active, password_reset_requested, created_at FROM students ORDER BY created_at DESC'
         )
-        .all() as Array<Record<string, unknown>>;
-      const students = studentsRaw.map((s) => ({
-        ...s,
-        is_active: Boolean(s.is_active),
-        password_reset_requested: Boolean(s.password_reset_requested),
-      }));
+        .all();
 
       const registrations = db
         .prepare(`
@@ -1973,98 +1904,19 @@ export function registerApiRoutes(app: Express): void {
     }
   });
 
-  app.delete('/api/admin/announcements/:id', requireAdmin, (req: AuthRequest, res: Response) => {
-    try {
-      const annId = Number(req.params.id);
-      if (!Number.isInteger(annId) || annId <= 0) {
-        res.status(400).json({ error: 'Invalid announcement ID.' });
-        return;
-      }
-      db.prepare('DELETE FROM announcements WHERE id = ?').run(annId);
-      res.json({ ok: true });
-    } catch (error) {
-      console.error('Delete announcement error:', error);
-      res.status(500).json({ error: 'Failed to delete announcement.' });
-    }
-  });
-
-  app.post('/api/admin/waitlist/:id/offer', requireAdmin, (req: AuthRequest, res: Response) => {
-    try {
-      const waitId = Number(req.params.id);
-      if (!Number.isInteger(waitId) || waitId <= 0) {
-        res.status(400).json({ error: 'Invalid waiting list entry.' });
-        return;
-      }
-      const waitRow = db.prepare('SELECT * FROM waiting_list WHERE id = ?').get(waitId) as
-        | Record<string, unknown>
-        | undefined;
-      if (!waitRow || waitRow.status !== 'waiting') {
-        res.status(400).json({ error: 'Waiting list entry is not currently waiting.' });
-        return;
-      }
-      const event = db.prepare('SELECT * FROM events WHERE id = ?').get(Number(waitRow.event_id)) as
-        | Record<string, unknown>
-        | undefined;
-      if (!event) {
-        res.status(404).json({ error: 'Associated event not found.' });
-        return;
-      }
-      const settings = getSettingsMap();
-      const hours = Math.max(1, Math.min(72, Number(req.body?.hours || settings.waitlist_claim_hours || 12)));
-      const expiresAt = new Date(Date.now() + hours * 3600 * 1000).toISOString();
-
-      db.prepare("UPDATE waiting_list SET status = 'offered', offer_expires_at = ? WHERE id = ?").run(
-        expiresAt,
-        waitId
-      );
-      db.prepare(`
-        INSERT INTO notifications (student_id, title_en, title_kn, title_hi, message_en, message_kn, message_hi, notif_type)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'waitlist_offer')
-      `).run(
-        Number(waitRow.student_id),
-        `Seat Offered: ${event.title_en}`,
-        `ಆಸನ ನೀಡಲಾಗಿದೆ: ${event.title_kn}`,
-        `सीट की पेशकश: ${event.title_hi}`,
-        `A seat has been offered to you for ${event.title_en}. Confirm within ${hours} hours from your Student Dashboard.`,
-        `${event.title_kn} ಗಾಗಿ ನಿಮಗೆ ಆಸನ ನೀಡಲಾಗಿದೆ. ${hours} ಗಂಟೆಗಳಲ್ಲಿ ದೃಢೀಕರಿಸಿ.`,
-        `${event.title_hi} के लिए आपको एक सीट की पेशकश की गई है। ${hours} घंटों के भीतर पुष्टि करें।`
-      );
-      res.json({ ok: true, offer_expires_at: expiresAt });
-    } catch (error) {
-      console.error('Waitlist offer error:', error);
-      res.status(500).json({ error: 'Failed to offer waiting list seat.' });
-    }
-  });
-
   app.patch('/api/admin/students/:id', requireAdmin, (req: AuthRequest, res: Response) => {
     try {
       const studentId = Number(req.params.id);
-      if (!Number.isInteger(studentId) || studentId <= 0) {
-        res.status(400).json({ error: 'Invalid student ID.' });
-        return;
-      }
       const { is_active, new_password } = req.body as Record<string, unknown>;
-      if (new_password !== undefined) {
-        const passwordError = validateStrongPassword(String(new_password));
-        if (passwordError) {
-          res.status(400).json({ error: passwordError });
-          return;
-        }
-        const hash = hashPassword(String(new_password));
+      if (is_active !== undefined) {
+        db.prepare('UPDATE students SET is_active = ? WHERE id = ?').run(is_active ? 1 : 0, studentId);
+      }
+      if (typeof new_password === 'string' && new_password.length >= 6) {
+        const hash = hashPassword(new_password);
         db.prepare('UPDATE students SET password_hash = ?, password_reset_requested = 0 WHERE id = ?').run(
           hash,
           studentId
         );
-        db.prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE student_id = ? AND used_at IS NULL").run(
-          studentId
-        );
-        revokeAllUserSessions(studentId, 'student');
-      }
-      if (is_active !== undefined) {
-        db.prepare('UPDATE students SET is_active = ? WHERE id = ?').run(is_active ? 1 : 0, studentId);
-        if (!is_active) {
-          revokeAllUserSessions(studentId, 'student');
-        }
       }
       res.json({ ok: true });
     } catch (error) {
@@ -2112,6 +1964,376 @@ export function registerApiRoutes(app: Express): void {
       res.status(500).json({ error: 'Failed to save settings.' });
     }
   });
+
+  app.get('/api/admin/backup', requireAdmin, (_req: AuthRequest, res: Response) => {
+    try {
+      const settings = getSettingsMap();
+      const site_settings = db
+        .prepare("SELECT key, value FROM site_settings WHERE key != 'needs_admin_restore'")
+        .all();
+      const venues = db.prepare('SELECT * FROM venues ORDER BY id ASC').all();
+      const events = db.prepare('SELECT * FROM events ORDER BY id ASC').all();
+      const announcements = db.prepare('SELECT * FROM announcements ORDER BY id ASC').all();
+      const students = db.prepare('SELECT * FROM students ORDER BY id ASC').all();
+      const teams = db.prepare('SELECT * FROM teams ORDER BY id ASC').all();
+      const team_members = db.prepare('SELECT * FROM team_members ORDER BY id ASC').all();
+      const registrations = db.prepare('SELECT * FROM registrations ORDER BY id ASC').all();
+      const waiting_list = db.prepare('SELECT * FROM waiting_list ORDER BY id ASC').all();
+      const attendance = db.prepare('SELECT * FROM attendance ORDER BY id ASC').all();
+      const certificates = db.prepare('SELECT * FROM certificates ORDER BY id ASC').all();
+      const feedback = db.prepare('SELECT * FROM feedback ORDER BY id ASC').all();
+      const notifications = db.prepare('SELECT * FROM notifications ORDER BY id ASC').all();
+
+      res.json({
+        updatedAt: new Date().toISOString(),
+        needsAdminRestore: settings.needs_admin_restore === '1',
+        data: {
+          site_settings,
+          venues,
+          events,
+          announcements,
+          students,
+          teams,
+          team_members,
+          registrations,
+          waiting_list,
+          attendance,
+          certificates,
+          feedback,
+          notifications,
+        },
+      });
+    } catch (error) {
+      console.error('Admin export backup error:', error);
+      res.status(500).json({ error: 'Failed to export campus backup.' });
+    }
+  });
+
+  app.post('/api/admin/restore-backup', requireAdmin, (req: AuthRequest, res: Response) => {
+    try {
+      const data = (req.body as { data?: Record<string, unknown> })?.data;
+      if (!data || typeof data !== 'object') {
+        res.status(400).json({ error: 'Invalid backup payload.' });
+        return;
+      }
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        restorePublicTables({
+          venues: Array.isArray(data.venues) ? (data.venues as Array<Record<string, unknown>>) : [],
+          events: Array.isArray(data.events) ? (data.events as Array<Record<string, unknown>>) : [],
+          announcements: Array.isArray(data.announcements)
+            ? (data.announcements as Array<Record<string, unknown>>)
+            : [],
+          site_settings: Array.isArray(data.site_settings)
+            ? (data.site_settings as Array<{ key: string; value: string }>)
+            : [],
+        });
+
+        if (Array.isArray(data.students)) {
+          const insStudent = db.prepare(`
+            INSERT OR IGNORE INTO students
+              (id, full_name, usn, department, year, section, email, password_hash, preferred_lang, is_active, password_reset_requested, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          for (const s of data.students as Array<Record<string, unknown>>) {
+            insStudent.run(
+              Number(s.id),
+              String(s.full_name || ''),
+              String(s.usn || ''),
+              String(s.department || 'CSE'),
+              Number(s.year || 1),
+              String(s.section || 'A'),
+              String(s.email || ''),
+              String(s.password_hash || ''),
+              String(s.preferred_lang || 'en'),
+              Number(s.is_active ?? 1),
+              Number(s.password_reset_requested ?? 0),
+              String(s.created_at || new Date().toISOString())
+            );
+          }
+        }
+
+        if (Array.isArray(data.teams)) {
+          const insTeam = db.prepare(`
+            INSERT OR IGNORE INTO teams (id, event_id, team_name, leader_student_id, created_at)
+            VALUES (?, ?, ?, ?, ?)
+          `);
+          for (const tm of data.teams as Array<Record<string, unknown>>) {
+            insTeam.run(
+              Number(tm.id),
+              Number(tm.event_id),
+              String(tm.team_name || ''),
+              Number(tm.leader_student_id),
+              String(tm.created_at || new Date().toISOString())
+            );
+          }
+        }
+
+        if (Array.isArray(data.team_members)) {
+          const insMember = db.prepare(`
+            INSERT OR IGNORE INTO team_members (id, team_id, member_name, member_usn, is_leader)
+            VALUES (?, ?, ?, ?, ?)
+          `);
+          for (const m of data.team_members as Array<Record<string, unknown>>) {
+            insMember.run(
+              Number(m.id),
+              Number(m.team_id),
+              String(m.member_name || ''),
+              String(m.member_usn || ''),
+              Number(m.is_leader ?? 0)
+            );
+          }
+        }
+
+        if (Array.isArray(data.registrations)) {
+          const insReg = db.prepare(`
+            INSERT OR IGNORE INTO registrations
+              (id, registration_code, event_id, student_id, team_id, qr_payload, status, registered_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          for (const r of data.registrations as Array<Record<string, unknown>>) {
+            insReg.run(
+              Number(r.id),
+              String(r.registration_code || ''),
+              Number(r.event_id),
+              Number(r.student_id),
+              r.team_id === null || r.team_id === undefined ? null : Number(r.team_id),
+              String(r.qr_payload || ''),
+              String(r.status || 'confirmed'),
+              String(r.registered_at || new Date().toISOString())
+            );
+          }
+        }
+
+        if (Array.isArray(data.waiting_list)) {
+          const insWait = db.prepare(`
+            INSERT OR IGNORE INTO waiting_list
+              (id, event_id, student_id, position, status, offer_expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+          `);
+          for (const w of data.waiting_list as Array<Record<string, unknown>>) {
+            insWait.run(
+              Number(w.id),
+              Number(w.event_id),
+              Number(w.student_id),
+              Number(w.position || 1),
+              String(w.status || 'waiting'),
+              w.offer_expires_at ? String(w.offer_expires_at) : null,
+              String(w.created_at || new Date().toISOString())
+            );
+          }
+        }
+
+        if (Array.isArray(data.attendance)) {
+          const validAdminIds = new Set(
+            (db.prepare('SELECT id FROM admins').all() as Array<{ id: number }>).map((a) => a.id)
+          );
+          const insAtt = db.prepare(`
+            INSERT OR IGNORE INTO attendance
+              (id, registration_id, event_id, student_id, marked_by_admin_id, marked_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `);
+          for (const a of data.attendance as Array<Record<string, unknown>>) {
+            const adminRef =
+              a.marked_by_admin_id !== null &&
+              a.marked_by_admin_id !== undefined &&
+              validAdminIds.has(Number(a.marked_by_admin_id))
+                ? Number(a.marked_by_admin_id)
+                : null;
+            insAtt.run(
+              Number(a.id),
+              Number(a.registration_id),
+              Number(a.event_id),
+              Number(a.student_id),
+              adminRef,
+              String(a.marked_at || new Date().toISOString())
+            );
+          }
+        }
+
+        if (Array.isArray(data.certificates)) {
+          const insCert = db.prepare(`
+            INSERT OR IGNORE INTO certificates
+              (id, certificate_code, registration_id, event_id, student_id, issued_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `);
+          for (const c of data.certificates as Array<Record<string, unknown>>) {
+            insCert.run(
+              Number(c.id),
+              String(c.certificate_code || ''),
+              Number(c.registration_id),
+              Number(c.event_id),
+              Number(c.student_id),
+              String(c.issued_at || new Date().toISOString())
+            );
+          }
+        }
+
+        if (Array.isArray(data.feedback)) {
+          const insFb = db.prepare(`
+            INSERT OR IGNORE INTO feedback
+              (id, event_id, student_id, rating, overall_experience, comments, suggestions, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          for (const f of data.feedback as Array<Record<string, unknown>>) {
+            insFb.run(
+              Number(f.id),
+              Number(f.event_id),
+              Number(f.student_id),
+              Number(f.rating || 5),
+              String(f.overall_experience || ''),
+              String(f.comments || ''),
+              String(f.suggestions || ''),
+              String(f.created_at || new Date().toISOString())
+            );
+          }
+        }
+
+        if (Array.isArray(data.notifications)) {
+          const insNotif = db.prepare(`
+            INSERT OR IGNORE INTO notifications
+              (id, student_id, title_en, title_kn, title_hi, message_en, message_kn, message_hi, notif_type, is_read, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          for (const n of data.notifications as Array<Record<string, unknown>>) {
+            insNotif.run(
+              Number(n.id),
+              n.student_id === null || n.student_id === undefined ? null : Number(n.student_id),
+              String(n.title_en || ''),
+              String(n.title_kn || ''),
+              String(n.title_hi || ''),
+              String(n.message_en || ''),
+              String(n.message_kn || ''),
+              String(n.message_hi || ''),
+              String(n.notif_type || 'info'),
+              Number(n.is_read ?? 0),
+              String(n.created_at || new Date().toISOString())
+            );
+          }
+        }
+
+        db.prepare("INSERT OR REPLACE INTO site_settings (key, value) VALUES ('needs_admin_restore', '0')").run();
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+
+      res.json({ restored: true });
+    } catch (error) {
+      console.error('Admin restore backup error:', error);
+      res.status(500).json({ error: 'Failed to restore admin backup.' });
+    }
+  });
+}
+
+function restorePublicTables(parsed: {
+  venues?: Array<Record<string, unknown>>;
+  events?: Array<Record<string, unknown>>;
+  announcements?: Array<Record<string, unknown>>;
+  site_settings?: Array<{ key: string; value: string }>;
+}): void {
+  const allowedSettingKeys = new Set([
+    'college_name',
+    'college_website',
+    'waitlist_claim_hours',
+    'college_logo_data_url',
+    'campus_map_image_data_url',
+  ]);
+  if (Array.isArray(parsed.site_settings)) {
+    const insSetting = db.prepare('INSERT OR REPLACE INTO site_settings (key, value) VALUES (?, ?)');
+    for (const s of parsed.site_settings) {
+      if (s && allowedSettingKeys.has(String(s.key))) {
+        insSetting.run(String(s.key), String(s.value ?? ''));
+      }
+    }
+  }
+
+  if (Array.isArray(parsed.venues)) {
+    const insVenue = db.prepare(`
+      INSERT OR IGNORE INTO venues
+        (id, name_en, name_kn, name_hi, building_name, floor_number, room_number, venue_type, capacity, map_x, map_y, lat, lng, is_placeholder, notes)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const v of parsed.venues) {
+      insVenue.run(
+        Number(v.id),
+        String(v.name_en || ''),
+        String(v.name_kn || v.name_en || ''),
+        String(v.name_hi || v.name_en || ''),
+        String(v.building_name || ''),
+        String(v.floor_number || ''),
+        String(v.room_number || ''),
+        String(v.venue_type || 'Auditorium'),
+        Number(v.capacity || 100),
+        Number(v.map_x ?? 50),
+        Number(v.map_y ?? 50),
+        v.lat === null || v.lat === undefined ? null : Number(v.lat),
+        v.lng === null || v.lng === undefined ? null : Number(v.lng),
+        Number(v.is_placeholder ?? 0),
+        String(v.notes || '')
+      );
+    }
+  }
+
+  if (Array.isArray(parsed.events)) {
+    const insEvent = db.prepare(`
+      INSERT OR IGNORE INTO events
+        (id, category_id, venue_id, title_en, title_kn, title_hi, description_en, description_kn, description_hi, event_date, start_time, end_time, registration_deadline, department, max_seats, registered_count, is_team_event, min_team_size, max_team_size, is_featured, is_sample, status, image_url, visual_theme, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const ev of parsed.events) {
+      insEvent.run(
+        Number(ev.id),
+        Number(ev.category_id),
+        Number(ev.venue_id),
+        String(ev.title_en || ''),
+        String(ev.title_kn || ev.title_en || ''),
+        String(ev.title_hi || ev.title_en || ''),
+        String(ev.description_en || ''),
+        String(ev.description_kn || ev.description_en || ''),
+        String(ev.description_hi || ev.description_en || ''),
+        String(ev.event_date || ''),
+        String(ev.start_time || ''),
+        String(ev.end_time || ''),
+        String(ev.registration_deadline || ''),
+        String(ev.department || 'All Departments'),
+        Number(ev.max_seats || 50),
+        Number(ev.registered_count || 0),
+        Number(ev.is_team_event ?? 0),
+        Number(ev.min_team_size ?? 1),
+        Number(ev.max_team_size ?? 1),
+        Number(ev.is_featured ?? 0),
+        Number(ev.is_sample ?? 0),
+        String(ev.status || 'upcoming'),
+        ev.image_url ? String(ev.image_url) : null,
+        String(ev.visual_theme || 'navy'),
+        String(ev.created_at || new Date().toISOString())
+      );
+    }
+  }
+
+  if (Array.isArray(parsed.announcements)) {
+    const insAnn = db.prepare(`
+      INSERT OR IGNORE INTO announcements
+        (id, title_en, title_kn, title_hi, body_en, body_kn, body_hi, published_at, is_pinned)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const a of parsed.announcements) {
+      insAnn.run(
+        Number(a.id),
+        String(a.title_en || ''),
+        String(a.title_kn || a.title_en || ''),
+        String(a.title_hi || a.title_en || ''),
+        String(a.body_en || ''),
+        String(a.body_kn || a.body_en || ''),
+        String(a.body_hi || a.body_en || ''),
+        String(a.published_at || new Date().toISOString()),
+        Number(a.is_pinned ?? 0)
+      );
+    }
+  }
 }
 
 function eventLabel(val: unknown): string {

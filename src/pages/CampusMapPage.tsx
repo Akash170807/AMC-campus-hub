@@ -30,7 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import { getDict, pickLocalized, type LanguageCode } from '../i18n/index.ts';
-import { createVenue, deleteVenue, formatReadableError, updateVenue } from '../lib/api.ts';
+import { apiFetch } from '../lib/api.ts';
 import type { AppView, CampusEvent, StudentRegistration, UserSession, Venue } from '../types.ts';
 
 interface CampusMapPageProps {
@@ -445,34 +445,41 @@ export const CampusMapPage: React.FC<CampusMapPageProps> = ({
     setErrorMsg('');
     try {
       if (editForm.id) {
-        await updateVenue(editForm.id, editForm);
+        await apiFetch(`/api/admin/venues/${editForm.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(editForm),
+        });
         setCreatingNew(false);
-        setStatusMsg('Venue saved permanently across all devices.');
+        setStatusMsg('Venue position & schematic details updated.');
       } else {
-        const newId = await createVenue(editForm);
+        const res = await apiFetch<{ id: number }>('/api/admin/venues', {
+          method: 'POST',
+          body: JSON.stringify(editForm),
+        });
         setCreatingNew(false);
-        setEditForm((prev) => ({ ...prev, id: newId }));
+        setEditForm((prev) => ({ ...prev, id: res.id }));
         setSelectedVenue({
-          id: newId,
+          id: res.id,
           name_en: editForm.name_en.trim(),
           name_kn: (editForm.name_kn || editForm.name_en).trim(),
           name_hi: (editForm.name_hi || editForm.name_en).trim(),
           building_name: editForm.building_name.trim(),
           floor_number: editForm.floor_number.trim() || 'Ground Floor',
-          room_number: editForm.room_number.trim(),
+          room_number: editForm.room_number.trim() || 'Main Hall',
           venue_type: editForm.venue_type,
           capacity: Math.max(1, Number(editForm.capacity) || 100),
           map_x: editForm.map_x,
           map_y: editForm.map_y,
           lat: editForm.lat,
           lng: editForm.lng,
+          is_placeholder: 0,
           notes: editForm.notes,
         });
-        setStatusMsg('New venue saved permanently to Google Maps & Campus Hub.');
+        setStatusMsg('New venue added to campus schematic & Google Maps.');
       }
       await onRefreshPublic();
     } catch (err) {
-      setErrorMsg(formatReadableError(err, 'Failed to save venue.'));
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save venue.');
     } finally {
       setSavingVenue(false);
     }
@@ -484,14 +491,14 @@ export const CampusMapPage: React.FC<CampusMapPageProps> = ({
     setStatusMsg('');
     setErrorMsg('');
     try {
-      await deleteVenue(editForm.id);
-      setStatusMsg('Venue removed permanently.');
+      await apiFetch(`/api/admin/venues/${editForm.id}`, { method: 'DELETE' });
+      setStatusMsg('Venue removed from schematic.');
       setCreatingNew(false);
       setEditForm(emptyVenueForm());
       setSelectedVenue(null);
       await onRefreshPublic();
     } catch (err) {
-      setErrorMsg(formatReadableError(err, 'Cannot delete venue.'));
+      setErrorMsg(err instanceof Error ? err.message : 'Cannot delete venue.');
     } finally {
       setSavingVenue(false);
     }

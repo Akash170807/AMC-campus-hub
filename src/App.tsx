@@ -5,16 +5,15 @@ import { Navbar } from './components/Navbar.tsx';
 import { QrTicketModal } from './components/QrTicketModal.tsx';
 import { RegistrationModal } from './components/RegistrationModal.tsx';
 import { type LanguageCode } from './i18n/index.ts';
+import { apiFetch, setMemoryAuthToken } from './lib/api.ts';
 import {
-  cancelRegistration,
-  fetchCurrentUser,
-  fetchPublicBootstrap,
-  fetchStudentDashboard,
-  formatReadableError,
-  joinWaitingList,
-  logoutSession,
-  updateUserLanguage,
-} from './lib/api.ts';
+  loadAdminFullBackup,
+  loadPublicBackup,
+  saveAdminFullBackup,
+  savePublicBackup,
+  type AdminFullBackupEnvelope,
+  type PublicBackupEnvelope,
+} from './lib/campusBackup.ts';
 import { AboutPage, VerifyCertificatePage } from './pages/AboutAndVerifyPages.tsx';
 import { AdminDashboardPage } from './pages/AdminDashboardPage.tsx';
 import { AuthPages } from './pages/AuthPages.tsx';
@@ -37,37 +36,14 @@ import type {
   WaitingListItem,
 } from './types.ts';
 
-function readInitialLang(): LanguageCode {
-  try {
-    const saved = localStorage.getItem('amc_lang');
-    if (saved === 'en' || saved === 'kn' || saved === 'hi') return saved;
-  } catch {
-    // Ignore storage access errors
-  }
-  return 'en';
-}
-
-function readInitialResetToken(): string {
-  try {
-    return new URLSearchParams(window.location.search).get('reset_token') || '';
-  } catch {
-    return '';
-  }
-}
-
 export default function App() {
-  const [initialResetToken] = useState<string>(readInitialResetToken);
-  const [lang, setLang] = useState<LanguageCode>(readInitialLang);
-  const [view, setView] = useState<AppView>(initialResetToken ? 'login' : 'home');
-  const [authNotice, setAuthNotice] = useState<{ usn?: string; message: string } | null>(null);
-
+  const [lang, setLang] = useState<LanguageCode>('en');
+  const [view, setView] = useState<AppView>('home');
   const [user, setUser] = useState<UserSession | null>(null);
-  const [hasClaimedAdmin, setHasClaimedAdmin] = useState(true);
-  const [authReady, setAuthReady] = useState(false);
-  const [catalogReady, setCatalogReady] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Public catalog state loaded from SQLite backend
+  // Public bootstrap data
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [categories, setCategories] = useState<EventCategory[]>([]);
   const [venues, setVenues] = useState<Venue[]>([]);
@@ -90,87 +66,141 @@ export default function App() {
     setTimeout(() => setToast(null), 4500);
   }, []);
 
-  const loadPublicData = useCallback(async () => {
-    try {
-      const catalog = await fetchPublicBootstrap();
-      setSettings(catalog.settings);
-      setCategories(catalog.categories);
-      setVenues(catalog.venues);
-      setAnnouncements(catalog.announcements);
-      setEvents(catalog.events);
-      setHasClaimedAdmin(catalog.hasClaimedAdmin);
-    } catch (err) {
-      showToast('error', formatReadableError(err));
-    }
-  }, [showToast]);
+  const hasAnyAdminBackupData = (data: AdminFullBackupEnvelope['data'] | undefined): boolean => {
+    if (!data) return false;
+    return (
+      (data.venues?.length || 0) > 0 ||
+      (data.events?.length || 0) > 0 ||
+      (data.announcements?.length || 0) > 0 ||
+      (data.students?.length || 0) > 0 ||
+      (data.registrations?.length || 0) > 0 ||
+      Boolean(data.site_settings?.some((s) => s.key === 'college_logo_data_url' && s.value))
+    );
+  };
 
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const [catalog, currentUser] = await Promise.all([
-          fetchPublicBootstrap().catch(() => null),
-          fetchCurrentUser().catch(() => null),
-        ]);
-        if (!active) return;
-        if (catalog) {
-          setSettings(catalog.settings);
-          setCategories(catalog.categories);
-          setVenues(catalog.venues);
-          setAnnouncements(catalog.announcements);
-          setEvents(catalog.events);
-          setHasClaimedAdmin(catalog.hasClaimedAdmin);
-        }
-        if (currentUser) {
-          setUser(currentUser);
-          if (currentUser.role === 'student' && currentUser.preferred_lang) {
-            setLang(currentUser.preferred_lang);
-          }
-        }
-      } finally {
-        if (active) {
-          setCatalogReady(true);
-          setAuthReady(true);
+  const syncOrRestoreAdminBackup = useCallback(async (allowRestore: boolean) => {
+    try {
+      const backupRes = await apiFetch<AdminFullBackupEnvelope & { needsAdminRestore?: boolean }>(
+        '/api/admin/backup'
+      );
+      const serverEmpty =
+        backupRes.data.venues.length === 0 &&
+        backupRes.data.events.length === 0 &&
+        backupRes.data.announcements.length === 0 &&
+        backupRes.data.students.length === 0;
+
+      if (allowRestore && (backupRes.needsAdminRestore || serverEmpty)) {
+        const savedFull = await loadAdminFullBackup();
+        if (savedFull && hasAnyAdminBackupData(savedFull.data)) {
+          await apiFetch('/api/admin/restore-backup', {
+            method: 'POST',
+            body: JSON.stringify({ data: savedFull.data }),
+          });
+          const refreshed = await apiFetch<AdminFullBackupEnvelope>('/api/admin/backup');
+          await saveAdminFullBackup({ updatedAt: refreshed.updatedAt, data: refreshed.data });
+          return true;
         }
       }
-    })();
-    return () => {
-      active = false;
-    };
+
+      await saveAdminFullBackup({ updatedAt: backupRes.updatedAt, data: backupRes.data });
+      return false;
+    } catch {
+      return false;
+    }
   }, []);
 
+  const loadPublicData = useCallback(
+    async (options?: { allowRestore?: boolean; syncAdmin?: boolean }) => {
+      const allowRestore = options?.allowRestore ?? false;
+      type BootstrapResponse = {
+        settings: Record<string, string>;
+        categories: EventCategory[];
+        venues: Venue[];
+        announcements: Announcement[];
+        events: CampusEvent[];
+        hasClaimedAdmin?: boolean;
+        publicBackup?: PublicBackupEnvelope;
+      };
+
+      let res = await apiFetch<BootstrapResponse>('/api/public/bootstrap');
+      if (allowRestore && !res.hasClaimedAdmin && !res.publicBackup?.hasUserData) {
+        const savedPublic = await loadPublicBackup();
+        if (savedPublic && savedPublic.hasUserData) {
+          const restoreRes = await apiFetch<{ restored: boolean }>('/api/public/restore-backup', {
+            method: 'POST',
+            body: JSON.stringify({ payloadJson: savedPublic.payloadJson, sig: savedPublic.sig }),
+          }).catch(() => ({ restored: false }));
+          if (restoreRes.restored) {
+            res = await apiFetch<BootstrapResponse>('/api/public/bootstrap');
+          }
+        }
+      }
+
+      if (res.publicBackup && (res.hasClaimedAdmin || res.publicBackup.hasUserData)) {
+        await savePublicBackup(res.publicBackup);
+      }
+
+      setSettings(res.settings || {});
+      setCategories(res.categories || []);
+      setVenues(res.venues || []);
+      setAnnouncements(res.announcements || []);
+      setEvents(res.events || []);
+
+      if (options?.syncAdmin) {
+        await syncOrRestoreAdminBackup(false);
+      }
+    },
+    [syncOrRestoreAdminBackup]
+  );
+
   const loadStudentDashboard = useCallback(async () => {
-    if (!user || user.role !== 'student') return;
     try {
-      const res = await fetchStudentDashboard();
-      setRegistrations(res.registrations);
-      setWaitingList(res.waitingList);
-      setNotifications(res.notifications);
-      setCertificates(res.certificates);
-    } catch (err) {
-      showToast('error', formatReadableError(err));
+      const res = await apiFetch<{
+        registrations: StudentRegistration[];
+        waitingList: WaitingListItem[];
+        notifications: NotificationItem[];
+        certificates: CertificateItem[];
+      }>('/api/student/dashboard');
+      setRegistrations(res.registrations || []);
+      setWaitingList(res.waitingList || []);
+      setNotifications(res.notifications || []);
+      setCertificates(res.certificates || []);
+    } catch {
+      // Ignore when not logged in as student
     }
-  }, [user, showToast]);
+  }, []);
 
   useEffect(() => {
-    if (authReady && user?.role === 'student') {
-      void loadStudentDashboard();
-    }
-  }, [authReady, user, loadStudentDashboard]);
+    Promise.all([
+      loadPublicData({ allowRestore: true }),
+      apiFetch<{ user: UserSession | null }>('/api/auth/me')
+        .then(async (res) => {
+          setUser(res.user);
+          if (res.user?.role === 'student') {
+            await loadStudentDashboard();
+          } else if (res.user?.role === 'admin') {
+            const restored = await syncOrRestoreAdminBackup(true);
+            if (restored) {
+              await loadPublicData({ allowRestore: false });
+            }
+          }
+        })
+        .catch(() => {}),
+    ]).finally(() => setLoading(false));
+  }, [loadPublicData, loadStudentDashboard, syncOrRestoreAdminBackup]);
 
   const handleLanguageChange = (newLang: LanguageCode) => {
     setLang(newLang);
-    try {
-      localStorage.setItem('amc_lang', newLang);
-    } catch {
-      // Ignore storage access errors
-    }
     if (user?.role === 'student') {
-      void updateUserLanguage(newLang).catch(() => {});
+      apiFetch('/api/auth/language', {
+        method: 'PATCH',
+        body: JSON.stringify({ preferred_lang: newLang }),
+      }).catch(() => {});
     }
   };
 
   const handleNavigate = (nextView: AppView) => {
+    // Protect authenticated student/admin views
     if (nextView === 'student-dashboard' && (!user || user.role !== 'student')) {
       setView('login');
       return;
@@ -186,27 +216,20 @@ export default function App() {
   const handleAuthenticated = async (authedUser: UserSession) => {
     setUser(authedUser);
     if (authedUser.role === 'student') {
-      if (authedUser.preferred_lang) {
-        setLang(authedUser.preferred_lang);
-      }
-      try {
-        const res = await fetchStudentDashboard();
-        setRegistrations(res.registrations);
-        setWaitingList(res.waitingList);
-        setNotifications(res.notifications);
-        setCertificates(res.certificates);
-      } catch {
-        // Handled by effect on user state change
-      }
+      await loadStudentDashboard();
       setView('student-dashboard');
     } else {
-      await loadPublicData();
+      const restored = await syncOrRestoreAdminBackup(true);
+      if (restored) {
+        await loadPublicData({ allowRestore: false });
+      }
       setView('admin-dashboard');
     }
   };
 
   const handleLogout = async () => {
-    await logoutSession().catch(() => {});
+    await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    setMemoryAuthToken(null);
     setUser(null);
     setRegistrations([]);
     setWaitingList([]);
@@ -216,7 +239,7 @@ export default function App() {
   };
 
   const handleAccountErased = async () => {
-    await logoutSession().catch(() => {});
+    setMemoryAuthToken(null);
     setUser(null);
     setRegistrations([]);
     setWaitingList([]);
@@ -224,12 +247,12 @@ export default function App() {
     setCertificates([]);
     await loadPublicData().catch(() => {});
     setView('home');
-    showToast('success', 'Your account and stored data have been permanently erased.');
+    showToast('success', 'Your account and stored login info have been erased.');
   };
 
   const handleSelectRegister = (ev: CampusEvent) => {
     if (!user) {
-      showToast('error', 'Please log in with your student USN and password to register.');
+      showToast('error', 'Please log in with your student account to register.');
       setView('login');
       return;
     }
@@ -247,21 +270,23 @@ export default function App() {
       return;
     }
     try {
-      const res = await joinWaitingList(ev.id);
+      const res = await apiFetch<{ position: number }>(`/api/student/events/${ev.id}/waitlist`, {
+        method: 'POST',
+      });
       showToast('success', `Added to waiting list at position #${res.position}.`);
       await Promise.all([loadPublicData(), loadStudentDashboard()]);
     } catch (err) {
-      showToast('error', formatReadableError(err));
+      showToast('error', err instanceof Error ? err.message : 'Could not join waiting list.');
     }
   };
 
   const handleCancelRegistration = async (reg: StudentRegistration) => {
     try {
-      await cancelRegistration(reg.id);
+      await apiFetch(`/api/student/registrations/${reg.id}`, { method: 'DELETE' });
       showToast('success', 'Registration cancelled and seat released.');
       await Promise.all([loadPublicData(), loadStudentDashboard()]);
     } catch (err) {
-      showToast('error', formatReadableError(err));
+      showToast('error', err instanceof Error ? err.message : 'Could not cancel registration.');
       throw err;
     }
   };
@@ -277,11 +302,9 @@ export default function App() {
   );
 
   const unreadNotifications = useMemo(
-    () => notifications.filter((n) => !n.is_read && n.student_id !== null).length,
+    () => notifications.filter((n) => n.is_read === 0 && n.student_id !== null).length,
     [notifications]
   );
-
-  const loading = !authReady || !catalogReady;
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F6F8FB] text-[#0B1D3A]">
@@ -298,9 +321,7 @@ export default function App() {
 
       {toast && (
         <div className="fixed bottom-5 right-5 z-50 max-w-sm px-4 py-3 rounded-lg shadow-lg border text-xs font-semibold bg-white border-slate-200 text-[#0B1D3A]">
-          <span className={toast.type === 'error' ? 'text-red-700' : 'text-emerald-700'}>
-            {toast.text}
-          </span>
+          <span className={toast.type === 'error' ? 'text-red-700' : 'text-emerald-700'}>{toast.text}</span>
         </div>
       )}
 
@@ -352,7 +373,7 @@ export default function App() {
                 user={user}
                 myRegistrations={registrations}
                 onNavigate={handleNavigate}
-                onRefreshPublic={loadPublicData}
+                onRefreshPublic={() => loadPublicData({ syncAdmin: user?.role === 'admin' })}
               />
             )}
 
@@ -367,19 +388,9 @@ export default function App() {
                 mode={view}
                 lang={lang}
                 logoUrl={settings.college_logo_data_url}
-                hasClaimedAdmin={hasClaimedAdmin}
-                initialResetToken={initialResetToken}
-                authNotice={authNotice}
-                onClearAuthNotice={() => setAuthNotice(null)}
-                onSignupSuccess={(registeredUsn, message) => {
-                  setAuthNotice({ usn: registeredUsn, message });
-                  setView('login');
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                }}
                 onChangeLang={handleLanguageChange}
                 onNavigate={handleNavigate}
                 onAuthenticated={handleAuthenticated}
-                onAdminClaimed={() => setHasClaimedAdmin(true)}
               />
             )}
 
@@ -399,7 +410,6 @@ export default function App() {
                 onRefreshDashboard={async () => {
                   await Promise.all([loadPublicData(), loadStudentDashboard()]);
                 }}
-                onProfileUpdated={(updated) => setUser(updated)}
                 onOpenFeedback={(ev) => setFeedbackEvent(ev)}
                 onAccountErased={handleAccountErased}
               />
@@ -408,13 +418,11 @@ export default function App() {
             {view === 'admin-dashboard' && user?.role === 'admin' && (
               <AdminDashboardPage
                 lang={lang}
-                adminUser={user}
                 events={events}
                 categories={categories}
                 venues={venues}
-                announcements={announcements}
                 settings={settings}
-                onRefreshPublic={loadPublicData}
+                onRefreshPublic={() => loadPublicData({ syncAdmin: true })}
                 onAccountErased={handleAccountErased}
               />
             )}
@@ -452,7 +460,6 @@ export default function App() {
       {feedbackEvent && (
         <FeedbackModal
           event={feedbackEvent}
-          student={user}
           lang={lang}
           onClose={() => setFeedbackEvent(null)}
           onSubmitted={async () => {

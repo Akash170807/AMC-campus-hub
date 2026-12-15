@@ -1,15 +1,15 @@
 import React, { useState } from 'react';
 import { CheckCircle2, Globe, Search, ShieldCheck } from 'lucide-react';
-import { formatReadableError, verifyCertificateByCode } from '../lib/api.ts';
+import { apiFetch } from '../lib/api.ts';
 import { getDict, pickLocalized, type LanguageCode } from '../i18n/index.ts';
-import type { AppView, CertificateItem } from '../types.ts';
+import type { AppView } from '../types.ts';
 
 export const VerifyCertificatePage: React.FC<{ lang: LanguageCode }> = ({ lang }) => {
   const t = getDict(lang);
   const [code, setCode] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [result, setResult] = useState<CertificateItem | null>(null);
+  const [result, setResult] = useState<Record<string, string> | null>(null);
 
   const handleVerify = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -18,10 +18,12 @@ export const VerifyCertificatePage: React.FC<{ lang: LanguageCode }> = ({ lang }
     if (!code.trim()) return;
     setLoading(true);
     try {
-      const cert = await verifyCertificateByCode(code);
-      setResult(cert);
+      const data = await apiFetch<{ valid: boolean; certificate: Record<string, string> }>(
+        `/api/public/certificates/verify/${encodeURIComponent(code.trim())}`
+      );
+      setResult(data.certificate);
     } catch (err) {
-      setError(formatReadableError(err, t.common.errorGeneric));
+      setError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
       setLoading(false);
     }

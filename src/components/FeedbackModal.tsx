@@ -1,18 +1,17 @@
 import React, { useState } from 'react';
 import { Star, X } from 'lucide-react';
-import { formatReadableError, submitEventFeedback } from '../lib/api.ts';
+import { apiFetch } from '../lib/api.ts';
 import { getDict, pickLocalized, type LanguageCode } from '../i18n/index.ts';
-import type { CampusEvent, UserSession } from '../types.ts';
+import type { CampusEvent } from '../types.ts';
 
 interface FeedbackModalProps {
   event: CampusEvent | null;
-  student: UserSession | null;
   lang: LanguageCode;
   onClose: () => void;
   onSubmitted: () => void;
 }
 
-export const FeedbackModal: React.FC<FeedbackModalProps> = ({ event, student, lang, onClose, onSubmitted }) => {
+export const FeedbackModal: React.FC<FeedbackModalProps> = ({ event, lang, onClose, onSubmitted }) => {
   const t = getDict(lang);
   const [rating, setRating] = useState(5);
   const [experience, setExperience] = useState('Excellent');
@@ -21,23 +20,26 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({ event, student, la
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  if (!event || !student) return null;
+  if (!event) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setLoading(true);
     try {
-      await submitEventFeedback(event.id, {
-        rating,
-        overall_experience: experience,
-        comments,
-        suggestions,
+      await apiFetch(`/api/student/events/${event.id}/feedback`, {
+        method: 'POST',
+        body: JSON.stringify({
+          rating,
+          overall_experience: experience,
+          comments,
+          suggestions,
+        }),
       });
       onSubmitted();
       onClose();
     } catch (err) {
-      setError(formatReadableError(err, t.common.errorGeneric));
+      setError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
       setLoading(false);
     }

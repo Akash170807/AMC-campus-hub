@@ -1,16 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Eye, EyeOff, KeyRound, LogIn, ShieldCheck, UserPlus } from 'lucide-react';
+import { Eye, EyeOff, ShieldCheck, Trash2, UserCheck } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark.tsx';
 import {
-  adminClaim,
-  adminLogin,
-  fetchAdminStatus,
-  formatReadableError,
-  studentForgotPassword,
-  studentLogin,
-  studentResetPassword,
-  studentSignup,
-} from '../lib/api.ts';
+  clearSavedAdminAccount,
+  findSavedStudentAccount,
+  getSavedAdminAccount,
+  getSavedStudentAccounts,
+  removeSavedStudentAccount,
+  saveAdminAccount,
+  saveStudentAccount,
+  type SavedAdminAccount,
+  type SavedStudentAccount,
+} from '../lib/accountVault.ts';
+import { apiFetch, setMemoryAuthToken } from '../lib/api.ts';
 import { getDict, LANGUAGES, type LanguageCode } from '../i18n/index.ts';
 import type { AppView, UserSession } from '../types.ts';
 
@@ -18,71 +20,43 @@ interface AuthPagesProps {
   mode: 'login' | 'signup' | 'admin-login';
   lang: LanguageCode;
   logoUrl?: string;
-  hasClaimedAdmin: boolean;
-  initialResetToken?: string;
-  authNotice?: { usn?: string; message: string } | null;
-  onClearAuthNotice?: () => void;
-  onSignupSuccess?: (usn: string, message: string) => void;
   onChangeLang: (lang: LanguageCode) => void;
   onNavigate: (view: AppView) => void;
-  onAuthenticated: (user: UserSession) => void | Promise<void>;
-  onAdminClaimed?: () => void;
+  onAuthenticated: (user: UserSession) => void;
 }
 
 const DEPARTMENTS = ['CSE', 'ISE', 'AI & ML', 'ECE', 'EEE', 'ME', 'Civil'];
-
-function validateStrongPasswordClient(password: string): string | null {
-  if (password.length < 8) {
-    return 'Password must be at least 8 characters long.';
-  }
-  if (!/[A-Z]/.test(password)) {
-    return 'Password must include at least one uppercase letter.';
-  }
-  if (!/[a-z]/.test(password)) {
-    return 'Password must include at least one lowercase letter.';
-  }
-  if (!/[0-9]/.test(password)) {
-    return 'Password must include at least one number.';
-  }
-  return null;
-}
 
 export const AuthPages: React.FC<AuthPagesProps> = ({
   mode,
   lang,
   logoUrl,
-  hasClaimedAdmin: initialHasClaimedAdmin,
-  initialResetToken = '',
-  authNotice = null,
-  onClearAuthNotice,
-  onSignupSuccess,
   onChangeLang,
   onNavigate,
   onAuthenticated,
-  onAdminClaimed,
 }) => {
   const t = getDict(lang);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [loading, setLoading] = useState(false);
-  const [forgotMode, setForgotMode] = useState(Boolean(initialResetToken));
-  const [resetTokenMode, setResetTokenMode] = useState(Boolean(initialResetToken));
+  const [forgotMode, setForgotMode] = useState(false);
+
+  // Saved account info (persisted until the user explicitly erases)
+  const [savedStudents, setSavedStudents] = useState<SavedStudentAccount[]>(() => getSavedStudentAccounts());
+  const [confirmEraseStudentKey, setConfirmEraseStudentKey] = useState<string | null>(null);
+  const [savedAdmin, setSavedAdmin] = useState<SavedAdminAccount | null>(() => getSavedAdminAccount());
+  const [confirmEraseAdmin, setConfirmEraseAdmin] = useState(false);
 
   // Student Login state
-  const [loginUsn, setLoginUsn] = useState('');
+  const [loginIdentifier, setLoginIdentifier] = useState(() => getSavedStudentAccounts()[0]?.email || '');
   const [loginPassword, setLoginPassword] = useState('');
-  const [rememberMe, setRememberMe] = useState(false);
-  const [showLoginPass, setShowLoginPass] = useState(false);
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
 
-  // Forgot & Reset Password state
-  const [resetUsn, setResetUsn] = useState('');
-  const [resetEmail, setResetEmail] = useState('');
-  const [resetToken, setResetToken] = useState(initialResetToken);
-  const [resetNewPassword, setResetNewPassword] = useState('');
-  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
-  const [showResetPass, setShowResetPass] = useState(false);
+  // Forgot password state
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotUsn, setForgotUsn] = useState('');
 
-  // Student Signup state
+  // Signup state
   const [fullName, setFullName] = useState('');
   const [usn, setUsn] = useState('');
   const [department, setDepartment] = useState('CSE');
@@ -91,49 +65,41 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [showSignupPass, setShowSignupPass] = useState(false);
+  const [showSignupPassword, setShowSignupPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
-  // Admin Login / First-time Claim state
-  const [hasClaimedAdmin, setHasClaimedAdmin] = useState(initialHasClaimedAdmin);
-  const [adminFullName, setAdminFullName] = useState('');
-  const [adminEmail, setAdminEmail] = useState('');
+  // Admin state
+  const [adminStatus, setAdminStatus] = useState<{ hasClaimedAdmin: boolean; hasEnvPasscode: boolean } | null>(null);
+  const [adminName, setAdminName] = useState('');
+  const [adminEmail, setAdminEmail] = useState(() => getSavedAdminAccount()?.email || '');
   const [adminPassword, setAdminPassword] = useState('');
-  const [adminConfirmPassword, setAdminConfirmPassword] = useState('');
-  const [showAdminPass, setShowAdminPass] = useState(false);
-
-  useEffect(() => {
-    setHasClaimedAdmin(initialHasClaimedAdmin);
-  }, [initialHasClaimedAdmin]);
-
-  useEffect(() => {
-    if (initialResetToken) {
-      setForgotMode(true);
-      setResetTokenMode(true);
-      setResetToken(initialResetToken);
-    }
-  }, [initialResetToken]);
-
-  useEffect(() => {
-    if (mode === 'login' && authNotice?.message) {
-      setSuccessMsg(authNotice.message);
-      if (authNotice.usn) {
-        setLoginUsn(authNotice.usn);
-      }
-      onClearAuthNotice?.();
-    }
-  }, [mode, authNotice, onClearAuthNotice]);
+  const [showAdminPassword, setShowAdminPassword] = useState(false);
 
   useEffect(() => {
     setError('');
-    if (mode !== 'login') {
-      setSuccessMsg('');
-      setForgotMode(false);
-      setResetTokenMode(false);
+    setSuccessMsg('');
+    setForgotMode(false);
+    setConfirmEraseAdmin(false);
+    setConfirmEraseStudentKey(null);
+
+    const localStudents = getSavedStudentAccounts();
+    setSavedStudents(localStudents);
+    if (mode === 'login' && localStudents.length > 0) {
+      setLoginIdentifier((prev) => prev || localStudents[0].email);
     }
+
+    const localAdmin = getSavedAdminAccount();
+    setSavedAdmin(localAdmin);
     if (mode === 'admin-login') {
-      void fetchAdminStatus()
-        .then((res) => setHasClaimedAdmin(res.hasClaimedAdmin))
-        .catch(() => {});
+      if (localAdmin) {
+        setAdminEmail((prev) => prev || localAdmin.email);
+      }
+      setAdminStatus(null);
+      apiFetch<{ hasClaimedAdmin: boolean; hasEnvPasscode: boolean }>('/api/auth/admin/status', {
+        cache: 'no-store',
+      })
+        .then(setAdminStatus)
+        .catch(() => setAdminStatus({ hasClaimedAdmin: Boolean(localAdmin), hasEnvPasscode: false }));
     }
   }, [mode]);
 
@@ -159,195 +125,133 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
     </div>
   );
 
-  const handleStudentLoginSubmit = async (e: React.FormEvent) => {
+  const handleStudentLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    setSuccessMsg('');
     setLoading(true);
     try {
-      const session = await studentLogin({
-        usn: loginUsn.trim().toUpperCase(),
-        password: loginPassword,
-        remember_me: rememberMe,
-        preferred_lang: lang,
+      const matchedSaved = findSavedStudentAccount(loginIdentifier);
+      const res = await apiFetch<{
+        user: UserSession;
+        token: string;
+        recoveryProfile?: Omit<SavedStudentAccount, 'saved_at'>;
+      }>('/api/auth/student/login', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: loginIdentifier,
+          password: loginPassword,
+          preferred_lang: lang,
+          recoveryProfile: matchedSaved || undefined,
+        }),
       });
-      await onAuthenticated(session);
+      if (res.recoveryProfile) {
+        saveStudentAccount(res.recoveryProfile);
+        setSavedStudents(getSavedStudentAccounts());
+      }
+      setMemoryAuthToken(res.token);
+      onAuthenticated(res.user);
     } catch (err) {
-      setError(formatReadableError(err, t.common.errorGeneric));
+      setError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
       setLoading(false);
     }
   };
 
-  const handleForgotPasswordSubmit = async (e: React.FormEvent) => {
+  const handleForgotSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setSuccessMsg('');
     setLoading(true);
     try {
-      const res = await studentForgotPassword({
-        usn: resetUsn.trim().toUpperCase(),
-        email: resetEmail.trim().toLowerCase(),
+      const res = await apiFetch<{ message: string }>('/api/auth/student/forgot-password', {
+        method: 'POST',
+        body: JSON.stringify({ email: forgotEmail, usn: forgotUsn }),
       });
       setSuccessMsg(res.message);
     } catch (err) {
-      setError(formatReadableError(err, t.common.errorGeneric));
+      setError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
       setLoading(false);
     }
   };
 
-  const handleResetPasswordSubmit = async (e: React.FormEvent) => {
+  const handleStudentSignup = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    setSuccessMsg('');
-    const passError = validateStrongPasswordClient(resetNewPassword);
-    if (passError) {
-      setError(passError);
-      return;
-    }
-    if (resetNewPassword !== resetConfirmPassword) {
-      setError('Passwords do not match.');
-      return;
-    }
     setLoading(true);
     try {
-      const message = await studentResetPassword({
-        token: resetToken.trim(),
-        new_password: resetNewPassword,
-        confirm_password: resetConfirmPassword,
+      const res = await apiFetch<{
+        user: UserSession;
+        token: string;
+        recoveryProfile?: Omit<SavedStudentAccount, 'saved_at'>;
+      }>('/api/auth/student/signup', {
+        method: 'POST',
+        body: JSON.stringify({
+          full_name: fullName,
+          usn,
+          department,
+          year,
+          section,
+          email,
+          password,
+          confirm_password: confirmPassword,
+          preferred_lang: lang,
+        }),
       });
-      setResetToken('');
-      setResetNewPassword('');
-      setResetConfirmPassword('');
-      setResetTokenMode(false);
-      setForgotMode(false);
-      setSuccessMsg(message);
-      if (typeof window !== 'undefined' && window.location.search.includes('reset_token=')) {
-        const nextUrl = new URL(window.location.href);
-        nextUrl.searchParams.delete('reset_token');
-        window.history.replaceState({}, '', nextUrl.toString());
+      if (res.recoveryProfile) {
+        saveStudentAccount(res.recoveryProfile);
+        setSavedStudents(getSavedStudentAccounts());
       }
+      setMemoryAuthToken(res.token);
+      onAuthenticated(res.user);
     } catch (err) {
-      setError(formatReadableError(err, t.common.errorGeneric));
+      setError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
       setLoading(false);
     }
   };
 
-  const handleStudentSignupSubmit = async (e: React.FormEvent) => {
+  const isAdminClaimFlow = Boolean(
+    adminStatus && !adminStatus.hasClaimedAdmin && !adminStatus.hasEnvPasscode && !savedAdmin
+  );
+
+  const handleAdminAuth = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    setSuccessMsg('');
-
-    const cleanName = fullName.trim();
-    const cleanUsn = usn.trim().toUpperCase();
-    const cleanEmail = email.trim().toLowerCase();
-
-    if (cleanName.length < 2) {
-      setError('Please enter your full name.');
-      return;
-    }
-    if (!/^[A-Z0-9]{6,15}$/.test(cleanUsn)) {
-      setError('Enter a valid alphanumeric USN (6 to 15 characters).');
-      return;
-    }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setError('Enter a valid email address.');
-      return;
-    }
-    const passError = validateStrongPasswordClient(password);
-    if (passError) {
-      setError(passError);
-      return;
-    }
-    if (password !== confirmPassword) {
-      setError('Passwords do not match.');
-      return;
-    }
-
     setLoading(true);
     try {
-      const res = await studentSignup({
-        full_name: cleanName,
-        usn: cleanUsn,
-        department,
-        year,
-        section,
-        email: cleanEmail,
-        password,
-        confirm_password: confirmPassword,
-        preferred_lang: lang,
+      const endpoint = isAdminClaimFlow ? '/api/auth/admin/claim' : '/api/auth/admin/login';
+      const canRecoverAdmin =
+        savedAdmin && savedAdmin.email.toLowerCase() === adminEmail.trim().toLowerCase();
+      const res = await apiFetch<{
+        user: UserSession;
+        token: string;
+        recoveryProfile?: Omit<SavedAdminAccount, 'saved_at'>;
+      }>(endpoint, {
+        method: 'POST',
+        body: JSON.stringify(
+          isAdminClaimFlow
+            ? { full_name: adminName, email: adminEmail, password: adminPassword }
+            : {
+                email: adminEmail,
+                password: adminPassword,
+                recoveryProfile: canRecoverAdmin ? savedAdmin : undefined,
+              }
+        ),
       });
-      setPassword('');
-      setConfirmPassword('');
-      if (onSignupSuccess) {
-        onSignupSuccess(res.usn, res.message);
-      } else {
-        setLoginUsn(res.usn);
-        setSuccessMsg(res.message);
-        onNavigate('login');
+      if (res.recoveryProfile) {
+        saveAdminAccount(res.recoveryProfile);
+        setSavedAdmin(getSavedAdminAccount());
       }
+      setAdminStatus({ hasClaimedAdmin: true, hasEnvPasscode: false });
+      setMemoryAuthToken(res.token);
+      onAuthenticated(res.user);
     } catch (err) {
-      setError(formatReadableError(err, t.common.errorGeneric));
+      setError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
       setLoading(false);
     }
   };
-
-  const handleAdminSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError('');
-    setSuccessMsg('');
-    if (!hasClaimedAdmin) {
-      const passError = validateStrongPasswordClient(adminPassword);
-      if (passError) {
-        setError(passError);
-        return;
-      }
-      if (adminPassword !== adminConfirmPassword) {
-        setError('Passwords do not match.');
-        return;
-      }
-    }
-    setLoading(true);
-    try {
-      if (!hasClaimedAdmin) {
-        const session = await adminClaim({
-          full_name: adminFullName.trim(),
-          email: adminEmail.trim().toLowerCase(),
-          password: adminPassword,
-          confirm_password: adminConfirmPassword,
-        });
-        setHasClaimedAdmin(true);
-        onAdminClaimed?.();
-        await onAuthenticated(session);
-      } else {
-        const session = await adminLogin({
-          email: adminEmail.trim().toLowerCase(),
-          password: adminPassword,
-        });
-        await onAuthenticated(session);
-      }
-    } catch (err) {
-      setError(formatReadableError(err, t.common.errorGeneric));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const headerTitle =
-    mode === 'admin-login'
-      ? hasClaimedAdmin
-        ? t.auth.adminLoginTitle
-        : t.auth.adminClaimTitle
-      : mode === 'signup'
-      ? t.auth.studentSignupTitle
-      : forgotMode
-      ? resetTokenMode
-        ? t.auth.resetPasswordTitle
-        : t.auth.forgotTitle
-      : t.auth.studentLoginTitle;
 
   return (
     <div className="min-h-[calc(100vh-4rem)] bg-[#F6F8FB] py-10 px-4 flex items-center justify-center">
@@ -357,11 +261,21 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
           <BrandMark logoUrl={logoUrl} size="lg" />
           <div>
             <p className="text-xs font-semibold text-[#B4690E]">{t.collegeName}</p>
-            <h1 className="font-display text-xl sm:text-2xl font-bold text-[#0B1D3A]">{headerTitle}</h1>
+            <h1 className="font-display text-xl sm:text-2xl font-bold text-[#0B1D3A]">
+              {mode === 'signup'
+                ? t.auth.studentSignupTitle
+                : mode === 'admin-login'
+                ? isAdminClaimFlow
+                  ? t.auth.adminClaimTitle
+                  : t.auth.adminLoginTitle
+                : forgotMode
+                ? t.auth.forgotTitle
+                : t.auth.studentLoginTitle}
+            </h1>
           </div>
         </div>
 
-        {/* Visible Language Selector */}
+        {/* Visible Language Selector on Login and Signup */}
         {LanguageSelectorBar}
 
         {error && (
@@ -369,99 +283,139 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
             {error}
           </div>
         )}
-
         {successMsg && (
           <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs sm:text-sm text-emerald-800">
             {successMsg}
           </div>
         )}
 
-        {/* STUDENT LOGIN (USN + PASSWORD + REMEMBER ME) */}
+        {/* STUDENT LOGIN / FORGOT PASSWORD */}
         {mode === 'login' && !forgotMode && (
-          <form onSubmit={handleStudentLoginSubmit} className="space-y-4">
+          <form onSubmit={handleStudentLogin} className="space-y-4">
+            {savedStudents.length > 0 && (
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0B1D3A]">
+                  <UserCheck className="w-3.5 h-3.5 text-[#D98A16]" />
+                  <span>Saved Student Account{savedStudents.length > 1 ? 's' : ''}</span>
+                </div>
+                <div className="space-y-1.5">
+                  {savedStudents.map((s) => {
+                    const isSelected =
+                      loginIdentifier.trim().toLowerCase() === s.email.toLowerCase() ||
+                      loginIdentifier.trim().toUpperCase() === s.usn.toUpperCase();
+                    const isConfirming = confirmEraseStudentKey === s.email;
+                    return (
+                      <div
+                        key={s.email}
+                        className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs transition-colors ${
+                          isSelected
+                            ? 'bg-white border-[#0B1D3A]/40'
+                            : 'bg-white/70 border-slate-200 hover:bg-white'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLoginIdentifier(s.email);
+                            setConfirmEraseStudentKey(null);
+                          }}
+                          className="text-left flex-1 min-w-0"
+                        >
+                          <p className="font-semibold text-[#0B1D3A] truncate">
+                            {s.full_name} <span className="font-mono text-[11px] text-slate-500">({s.usn})</span>
+                          </p>
+                          <p className="text-[11px] text-slate-500 truncate">
+                            {s.department} · {s.email}
+                          </p>
+                        </button>
+                        {isConfirming ? (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                removeSavedStudentAccount(s.email);
+                                const next = getSavedStudentAccounts();
+                                setSavedStudents(next);
+                                setConfirmEraseStudentKey(null);
+                                if (isSelected) {
+                                  setLoginIdentifier(next[0]?.email || '');
+                                  setLoginPassword('');
+                                }
+                              }}
+                              className="px-2 py-1 text-[11px] font-semibold rounded bg-red-600 text-white hover:bg-red-700"
+                            >
+                              Erase
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmEraseStudentKey(null)}
+                              className="px-2 py-1 text-[11px] font-semibold rounded border border-slate-300 text-slate-600 hover:bg-slate-100"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmEraseStudentKey(s.email)}
+                            title="Erase saved student info from this device"
+                            className="p-1.5 text-slate-400 hover:text-red-600 rounded transition-colors shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <div>
-              <label htmlFor="student-login-usn" className="block text-xs font-semibold text-slate-700 mb-1">
-                {t.auth.usn}
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                {t.auth.emailOrUsn}
               </label>
               <input
-                id="student-login-usn"
                 type="text"
                 required
-                autoComplete="username"
-                value={loginUsn}
-                onChange={(e) => setLoginUsn(e.target.value.toUpperCase())}
-                placeholder="1AM24CS045"
-                className="w-full h-11 px-3.5 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:border-[#0B1D3A]"
+                value={loginIdentifier}
+                onChange={(e) => setLoginIdentifier(e.target.value)}
+                placeholder="student@amcec.edu.in or 1AM24CS001"
+                className="w-full h-10 px-3 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-[#0B1D3A]"
               />
             </div>
 
             <div>
-              <div className="flex items-center justify-between mb-1">
-                <label htmlFor="student-login-password" className="block text-xs font-semibold text-slate-700">
-                  {t.auth.password}
-                </label>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setError('');
-                    setSuccessMsg('');
-                    setResetUsn(loginUsn);
-                    setResetTokenMode(false);
-                    setForgotMode(true);
-                  }}
-                  className="text-xs font-semibold text-[#B4690E] hover:underline"
-                >
-                  {t.auth.forgotPassword}
-                </button>
-              </div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                {t.auth.password}
+              </label>
               <div className="relative">
                 <input
-                  id="student-login-password"
-                  type={showLoginPass ? 'text' : 'password'}
+                  type={showLoginPassword ? 'text' : 'password'}
                   required
-                  autoComplete="current-password"
                   value={loginPassword}
                   onChange={(e) => setLoginPassword(e.target.value)}
-                  className="w-full h-11 pl-3.5 pr-10 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-[#0B1D3A]"
+                  className="w-full h-10 pl-3 pr-10 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-[#0B1D3A]"
                 />
                 <button
                   type="button"
-                  onClick={() => setShowLoginPass((v) => !v)}
-                  aria-label={showLoginPass ? 'Hide password' : 'Show password'}
+                  onClick={() => setShowLoginPassword((prev) => !prev)}
+                  aria-label={showLoginPassword ? 'Hide password' : 'View password'}
+                  title={showLoginPassword ? 'Hide password' : 'View password'}
                   className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-[#0B1D3A]"
                 >
-                  {showLoginPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  {showLoginPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
             </div>
 
-            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
-              <input
-                id="student-remember-me"
-                type="checkbox"
-                checked={rememberMe}
-                onChange={(e) => setRememberMe(e.target.checked)}
-                className="w-4 h-4 rounded border-slate-300 text-[#0B1D3A] focus:ring-[#0B1D3A]"
-              />
-              <span>{t.auth.rememberMe}</span>
-            </label>
-
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full h-11 rounded-lg bg-[#0B1D3A] text-white text-sm font-semibold hover:bg-[#162E54] transition-colors inline-flex items-center justify-center gap-2 disabled:opacity-60"
-            >
-              <LogIn className="w-4 h-4 text-[#F5C469]" />
-              {loading ? t.common.loading : t.auth.loginBtn}
-            </button>
-
-            <div className="flex items-center justify-between text-xs pt-2 border-t border-slate-100">
+            <div className="flex items-center justify-between text-xs">
               <button
                 type="button"
-                onClick={() => onNavigate('signup')}
-                className="font-semibold text-[#0B1D3A] hover:underline"
+                onClick={() => setForgotMode(true)}
+                className="font-semibold text-[#B4690E] hover:underline"
               >
-                {t.auth.createAccount}
+                {t.auth.forgotPassword}
               </button>
               <button
                 type="button"
@@ -471,183 +425,75 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
                 {t.auth.switchToAdmin}
               </button>
             </div>
-          </form>
-        )}
-
-        {/* STUDENT FORGOT PASSWORD REQUEST */}
-        {mode === 'login' && forgotMode && !resetTokenMode && (
-          <form onSubmit={handleForgotPasswordSubmit} className="space-y-4">
-            <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 text-xs text-slate-600 leading-relaxed flex items-start gap-2.5">
-              <KeyRound className="w-4 h-4 text-[#D98A16] shrink-0 mt-0.5" />
-              <span>{t.auth.forgotDesc}</span>
-            </div>
-
-            <div>
-              <label htmlFor="reset-usn" className="block text-xs font-semibold text-slate-700 mb-1">
-                {t.auth.usn}
-              </label>
-              <input
-                id="reset-usn"
-                type="text"
-                required
-                value={resetUsn}
-                onChange={(e) => setResetUsn(e.target.value.toUpperCase())}
-                placeholder="1AM24CS045"
-                className="w-full h-10 px-3 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:border-[#0B1D3A]"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="reset-email" className="block text-xs font-semibold text-slate-700 mb-1">
-                {t.auth.email}
-              </label>
-              <input
-                id="reset-email"
-                type="email"
-                required
-                value={resetEmail}
-                onChange={(e) => setResetEmail(e.target.value)}
-                placeholder="student@amceducation.in"
-                className="w-full h-10 px-3 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-[#0B1D3A]"
-              />
-            </div>
 
             <button
               type="submit"
               disabled={loading}
-              className="w-full h-11 rounded-lg bg-[#0B1D3A] text-white text-sm font-semibold hover:bg-[#162E54] transition-colors disabled:opacity-60"
+              className="w-full h-11 rounded-lg bg-[#0B1D3A] text-white text-sm font-semibold hover:bg-[#162E54] transition-colors"
             >
-              {loading ? t.common.loading : t.auth.submitReset}
+              {loading ? t.common.loading : t.auth.loginBtn}
             </button>
 
-            <div className="flex flex-col items-center gap-2 pt-1">
+            <p className="text-center text-xs text-slate-600 pt-2">
               <button
                 type="button"
-                onClick={() => {
-                  setError('');
-                  setSuccessMsg('');
-                  setResetTokenMode(true);
-                }}
-                className="text-xs font-semibold text-[#B4690E] hover:underline"
+                onClick={() => onNavigate('signup')}
+                className="font-semibold text-[#0B1D3A] hover:underline"
               >
-                {t.auth.haveResetToken}
+                {t.auth.createAccount}
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setError('');
-                  setSuccessMsg('');
-                  setForgotMode(false);
-                }}
-                className="w-full py-1.5 text-xs font-semibold text-slate-600 hover:text-[#0B1D3A] inline-flex items-center justify-center gap-1.5"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                {t.auth.backToLogin}
-              </button>
-            </div>
+            </p>
           </form>
         )}
 
-        {/* STUDENT RESET PASSWORD VIA TIME-LIMITED TOKEN */}
-        {mode === 'login' && forgotMode && resetTokenMode && (
-          <form onSubmit={handleResetPasswordSubmit} className="space-y-4">
-            <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 text-xs text-slate-600 leading-relaxed flex items-start gap-2.5">
-              <KeyRound className="w-4 h-4 text-[#D98A16] shrink-0 mt-0.5" />
-              <span>{t.auth.resetPasswordDesc}</span>
-            </div>
-
+        {mode === 'login' && forgotMode && (
+          <form onSubmit={handleForgotSubmit} className="space-y-4">
+            <p className="text-xs text-slate-600 leading-relaxed">{t.auth.forgotDesc}</p>
             <div>
-              <label htmlFor="reset-token-input" className="block text-xs font-semibold text-slate-700 mb-1">
-                {t.auth.resetTokenLabel}
-              </label>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">{t.auth.email}</label>
               <input
-                id="reset-token-input"
-                type="text"
+                type="email"
                 required
-                value={resetToken}
-                onChange={(e) => setResetToken(e.target.value)}
-                placeholder="Paste verification token"
-                className="w-full h-10 px-3 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:border-[#0B1D3A]"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="reset-new-password" className="block text-xs font-semibold text-slate-700 mb-1">
-                {t.auth.newPassword}
-              </label>
-              <div className="relative">
-                <input
-                  id="reset-new-password"
-                  type={showResetPass ? 'text' : 'password'}
-                  required
-                  minLength={8}
-                  autoComplete="new-password"
-                  value={resetNewPassword}
-                  onChange={(e) => setResetNewPassword(e.target.value)}
-                  className="w-full h-10 pl-3 pr-9 text-sm border border-slate-300 rounded-lg"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowResetPass((v) => !v)}
-                  aria-label={showResetPass ? 'Hide password' : 'Show password'}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-[#0B1D3A]"
-                >
-                  {showResetPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-              <p className="text-[11px] text-slate-500 mt-1">{t.auth.strongPasswordHint}</p>
-            </div>
-
-            <div>
-              <label htmlFor="reset-confirm-password" className="block text-xs font-semibold text-slate-700 mb-1">
-                {t.auth.confirmPassword}
-              </label>
-              <input
-                id="reset-confirm-password"
-                type={showResetPass ? 'text' : 'password'}
-                required
-                minLength={8}
-                autoComplete="new-password"
-                value={resetConfirmPassword}
-                onChange={(e) => setResetConfirmPassword(e.target.value)}
+                value={forgotEmail}
+                onChange={(e) => setForgotEmail(e.target.value)}
                 className="w-full h-10 px-3 text-sm border border-slate-300 rounded-lg"
               />
             </div>
-
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">{t.auth.usn}</label>
+              <input
+                type="text"
+                required
+                value={forgotUsn}
+                onChange={(e) => setForgotUsn(e.target.value.toUpperCase())}
+                className="w-full h-10 px-3 text-sm font-mono border border-slate-300 rounded-lg"
+              />
+            </div>
             <button
               type="submit"
               disabled={loading}
-              className="w-full h-11 rounded-lg bg-[#0B1D3A] text-white text-sm font-semibold hover:bg-[#162E54] transition-colors disabled:opacity-60"
+              className="w-full h-11 rounded-lg bg-[#0B1D3A] text-white text-sm font-semibold hover:bg-[#162E54]"
             >
-              {loading ? t.common.loading : t.auth.resetPasswordBtn}
+              {loading ? t.common.loading : t.auth.submitReset}
             </button>
-
             <button
               type="button"
-              onClick={() => {
-                setError('');
-                setSuccessMsg('');
-                setResetTokenMode(false);
-                setForgotMode(false);
-              }}
-              className="w-full py-2 text-xs font-semibold text-slate-600 hover:text-[#0B1D3A] inline-flex items-center justify-center gap-1.5"
+              onClick={() => setForgotMode(false)}
+              className="w-full text-xs font-semibold text-slate-600 hover:underline"
             >
-              <ArrowLeft className="w-3.5 h-3.5" />
               {t.auth.backToLogin}
             </button>
           </form>
         )}
 
-        {/* STUDENT REGISTRATION */}
+        {/* STUDENT SIGNUP */}
         {mode === 'signup' && (
-          <form onSubmit={handleStudentSignupSubmit} className="space-y-4">
+          <form onSubmit={handleStudentSignup} className="space-y-4">
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label htmlFor="signup-name" className="block text-xs font-semibold text-slate-700 mb-1">
-                  {t.auth.fullName}
-                </label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">{t.auth.fullName}</label>
                 <input
-                  id="signup-name"
                   type="text"
                   required
                   value={fullName}
@@ -656,11 +502,8 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
                 />
               </div>
               <div>
-                <label htmlFor="signup-usn" className="block text-xs font-semibold text-slate-700 mb-1">
-                  {t.auth.usn}
-                </label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">{t.auth.usn}</label>
                 <input
-                  id="signup-usn"
                   type="text"
                   required
                   value={usn}
@@ -673,11 +516,8 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
 
             <div className="grid grid-cols-3 gap-3">
               <div>
-                <label htmlFor="signup-dept" className="block text-xs font-semibold text-slate-700 mb-1">
-                  {t.auth.department}
-                </label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">{t.auth.department}</label>
                 <select
-                  id="signup-dept"
                   value={department}
                   onChange={(e) => setDepartment(e.target.value)}
                   className="w-full h-10 px-2.5 text-sm border border-slate-300 rounded-lg bg-white"
@@ -690,11 +530,8 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
                 </select>
               </div>
               <div>
-                <label htmlFor="signup-year" className="block text-xs font-semibold text-slate-700 mb-1">
-                  {t.auth.year}
-                </label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">{t.auth.year}</label>
                 <select
-                  id="signup-year"
                   value={year}
                   onChange={(e) => setYear(Number(e.target.value))}
                   className="w-full h-10 px-2.5 text-sm border border-slate-300 rounded-lg bg-white"
@@ -707,11 +544,8 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
                 </select>
               </div>
               <div>
-                <label htmlFor="signup-section" className="block text-xs font-semibold text-slate-700 mb-1">
-                  {t.auth.section}
-                </label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">{t.auth.section}</label>
                 <select
-                  id="signup-section"
                   value={section}
                   onChange={(e) => setSection(e.target.value)}
                   className="w-full h-10 px-2.5 text-sm border border-slate-300 rounded-lg bg-white"
@@ -726,211 +560,218 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
             </div>
 
             <div>
-              <label htmlFor="signup-email" className="block text-xs font-semibold text-slate-700 mb-1">
-                {t.auth.email}
-              </label>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">{t.auth.email}</label>
               <input
-                id="signup-email"
                 type="email"
                 required
-                autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="student@amceducation.in"
                 className="w-full h-10 px-3 text-sm border border-slate-300 rounded-lg"
               />
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label htmlFor="signup-password" className="block text-xs font-semibold text-slate-700 mb-1">
-                  {t.auth.password}
-                </label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">{t.auth.password}</label>
                 <div className="relative">
                   <input
-                    id="signup-password"
-                    type={showSignupPass ? 'text' : 'password'}
+                    type={showSignupPassword ? 'text' : 'password'}
                     required
-                    minLength={8}
-                    autoComplete="new-password"
+                    minLength={6}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    className="w-full h-10 pl-3 pr-9 text-sm border border-slate-300 rounded-lg"
+                    className="w-full h-10 pl-3 pr-10 text-sm border border-slate-300 rounded-lg"
                   />
                   <button
                     type="button"
-                    onClick={() => setShowSignupPass((v) => !v)}
-                    aria-label={showSignupPass ? 'Hide password' : 'Show password'}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-[#0B1D3A]"
+                    onClick={() => setShowSignupPassword((prev) => !prev)}
+                    aria-label={showSignupPassword ? 'Hide password' : 'View password'}
+                    title={showSignupPassword ? 'Hide password' : 'View password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-[#0B1D3A]"
                   >
-                    {showSignupPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    {showSignupPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
               </div>
               <div>
-                <label htmlFor="signup-confirm-password" className="block text-xs font-semibold text-slate-700 mb-1">
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
                   {t.auth.confirmPassword}
                 </label>
-                <input
-                  id="signup-confirm-password"
-                  type={showSignupPass ? 'text' : 'password'}
-                  required
-                  minLength={8}
-                  autoComplete="new-password"
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  className="w-full h-10 px-3 text-sm border border-slate-300 rounded-lg"
-                />
+                <div className="relative">
+                  <input
+                    type={showConfirmPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    className="w-full h-10 pl-3 pr-10 text-sm border border-slate-300 rounded-lg"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPassword((prev) => !prev)}
+                    aria-label={showConfirmPassword ? 'Hide confirm password' : 'View confirm password'}
+                    title={showConfirmPassword ? 'Hide confirm password' : 'View confirm password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-[#0B1D3A]"
+                  >
+                    {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
             </div>
-            <p className="text-[11px] text-slate-500 -mt-2">{t.auth.strongPasswordHint}</p>
 
             <button
               type="submit"
               disabled={loading}
-              className="w-full h-11 rounded-lg bg-[#0B1D3A] text-white text-sm font-semibold hover:bg-[#162E54] transition-colors inline-flex items-center justify-center gap-2 disabled:opacity-60"
+              className="w-full h-11 rounded-lg bg-[#0B1D3A] text-white text-sm font-semibold hover:bg-[#162E54] transition-colors"
             >
-              <UserPlus className="w-4 h-4 text-[#F5C469]" />
               {loading ? t.common.loading : t.auth.signupBtn}
             </button>
 
-            <div className="flex items-center justify-between text-xs pt-2 border-t border-slate-100">
+            <p className="text-center text-xs text-slate-600">
+              {t.auth.alreadyHaveAccount}{' '}
               <button
                 type="button"
                 onClick={() => onNavigate('login')}
                 className="font-semibold text-[#0B1D3A] hover:underline"
               >
-                {t.auth.alreadyHaveAccount}
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('admin-login')}
-                className="font-semibold text-slate-600 hover:text-[#0B1D3A]"
-              >
-                {t.auth.switchToAdmin}
-              </button>
-            </div>
-          </form>
-        )}
-
-        {/* ADMINISTRATOR LOGIN OR FIRST-TIME ADMIN CLAIM */}
-        {mode === 'admin-login' && (
-          <form onSubmit={handleAdminSubmit} className="space-y-4">
-            <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-1.5 text-xs text-slate-600">
-              <div className="flex items-center gap-2 font-semibold text-[#0B1D3A]">
-                <ShieldCheck className="w-4 h-4 text-[#D98A16]" />
-                <span>
-                  {hasClaimedAdmin ? 'Authorized Campus Administrator Access' : t.auth.adminClaimTitle}
-                </span>
-              </div>
-              <p className="leading-relaxed">
-                {hasClaimedAdmin
-                  ? 'Sign in with your administrator email and password to manage events, student accounts, QR attendance, venues, and certificates.'
-                  : t.auth.adminClaimDesc}
-              </p>
-            </div>
-
-            {!hasClaimedAdmin && (
-              <div>
-                <label htmlFor="admin-claim-name" className="block text-xs font-semibold text-slate-700 mb-1">
-                  {t.auth.fullName}
-                </label>
-                <input
-                  id="admin-claim-name"
-                  type="text"
-                  required
-                  value={adminFullName}
-                  onChange={(e) => setAdminFullName(e.target.value)}
-                  placeholder="Campus Event Coordinator"
-                  className="w-full h-10 px-3 text-sm border border-slate-300 rounded-lg"
-                />
-              </div>
-            )}
-
-            <div>
-              <label htmlFor="admin-email" className="block text-xs font-semibold text-slate-700 mb-1">
-                {t.auth.email}
-              </label>
-              <input
-                id="admin-email"
-                type="email"
-                required
-                autoComplete="email"
-                value={adminEmail}
-                onChange={(e) => setAdminEmail(e.target.value)}
-                placeholder="admin@amceducation.in"
-                className="w-full h-10 px-3 text-sm border border-slate-300 rounded-lg"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="admin-password" className="block text-xs font-semibold text-slate-700 mb-1">
-                {t.auth.password}
-              </label>
-              <div className="relative">
-                <input
-                  id="admin-password"
-                  type={showAdminPass ? 'text' : 'password'}
-                  required
-                  minLength={hasClaimedAdmin ? 6 : 8}
-                  autoComplete={hasClaimedAdmin ? 'current-password' : 'new-password'}
-                  value={adminPassword}
-                  onChange={(e) => setAdminPassword(e.target.value)}
-                  className="w-full h-10 pl-3 pr-10 text-sm border border-slate-300 rounded-lg"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowAdminPass((v) => !v)}
-                  aria-label={showAdminPass ? 'Hide password' : 'Show password'}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-[#0B1D3A]"
-                >
-                  {showAdminPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-              {!hasClaimedAdmin && <p className="text-[11px] text-slate-500 mt-1">{t.auth.strongPasswordHint}</p>}
-            </div>
-
-            {!hasClaimedAdmin && (
-              <div>
-                <label htmlFor="admin-confirm-password" className="block text-xs font-semibold text-slate-700 mb-1">
-                  {t.auth.confirmPassword}
-                </label>
-                <input
-                  id="admin-confirm-password"
-                  type={showAdminPass ? 'text' : 'password'}
-                  required
-                  minLength={8}
-                  autoComplete="new-password"
-                  value={adminConfirmPassword}
-                  onChange={(e) => setAdminConfirmPassword(e.target.value)}
-                  className="w-full h-10 px-3 text-sm border border-slate-300 rounded-lg"
-                />
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full h-11 rounded-lg bg-[#0B1D3A] text-white text-sm font-semibold hover:bg-[#162E54] transition-colors inline-flex items-center justify-center gap-2 disabled:opacity-60"
-            >
-              <ShieldCheck className="w-4 h-4 text-[#F5C469]" />
-              {loading
-                ? t.common.loading
-                : hasClaimedAdmin
-                ? t.auth.loginBtn
-                : t.auth.adminClaimTitle}
-            </button>
-
-            <p className="text-center text-xs pt-2 border-t border-slate-100">
-              <button
-                type="button"
-                onClick={() => onNavigate('login')}
-                className="font-semibold text-slate-600 hover:underline"
-              >
-                {t.auth.switchToStudent}
+                {t.auth.loginBtn}
               </button>
             </p>
           </form>
+        )}
+
+        {/* ADMIN LOGIN / FIRST-RUN CLAIM */}
+        {mode === 'admin-login' && (
+          adminStatus === null ? (
+            <div className="py-8 text-center text-xs text-slate-500">{t.common.loading}</div>
+          ) : (
+            <form onSubmit={handleAdminAuth} className="space-y-4">
+              {savedAdmin && (
+                <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 flex items-center justify-between gap-2">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <ShieldCheck className="w-4 h-4 text-[#D98A16] shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-[#0B1D3A] truncate">
+                        Saved Admin: {savedAdmin.full_name}
+                      </p>
+                      <p className="text-[11px] text-slate-500 truncate">{savedAdmin.email}</p>
+                    </div>
+                  </div>
+                  {confirmEraseAdmin ? (
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          clearSavedAdminAccount();
+                          setSavedAdmin(null);
+                          setAdminEmail('');
+                          setAdminPassword('');
+                          setConfirmEraseAdmin(false);
+                        }}
+                        className="px-2 py-1 text-[11px] font-semibold rounded bg-red-600 text-white hover:bg-red-700"
+                      >
+                        Erase
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmEraseAdmin(false)}
+                        className="px-2 py-1 text-[11px] font-semibold rounded border border-slate-300 text-slate-600 hover:bg-slate-100"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmEraseAdmin(true)}
+                      title="Erase saved admin info from this device"
+                      className="px-2 py-1 text-[11px] font-semibold text-red-600 hover:bg-red-50 rounded inline-flex items-center gap-1 shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Erase
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {isAdminClaimFlow && (
+                <>
+                  <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3">
+                    {t.auth.adminClaimDesc}
+                  </p>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">{t.auth.fullName}</label>
+                    <input
+                      type="text"
+                      required
+                      value={adminName}
+                      onChange={(e) => setAdminName(e.target.value)}
+                      placeholder="Dr. Event Coordinator"
+                      className="w-full h-10 px-3 text-sm border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                </>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">{t.auth.email}</label>
+                <input
+                  type="email"
+                  required={!adminStatus.hasEnvPasscode}
+                  value={adminEmail}
+                  onChange={(e) => setAdminEmail(e.target.value)}
+                  placeholder="admin@amcec.edu.in"
+                  className="w-full h-10 px-3 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">{t.auth.password}</label>
+                <div className="relative">
+                  <input
+                    type={showAdminPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    placeholder={isAdminClaimFlow ? 'Minimum 6 characters' : ''}
+                    value={adminPassword}
+                    onChange={(e) => setAdminPassword(e.target.value)}
+                    className="w-full h-10 pl-3 pr-10 text-sm border border-slate-300 rounded-lg"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowAdminPassword((prev) => !prev)}
+                    aria-label={showAdminPassword ? 'Hide password' : 'View password'}
+                    title={showAdminPassword ? 'Hide password' : 'View password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-[#0B1D3A]"
+                  >
+                    {showAdminPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full h-11 rounded-lg bg-[#0B1D3A] text-white text-sm font-semibold hover:bg-[#162E54]"
+              >
+                {loading
+                  ? t.common.loading
+                  : isAdminClaimFlow
+                  ? t.auth.adminClaimTitle
+                  : t.auth.loginBtn}
+              </button>
+
+              <p className="text-center text-xs">
+                <button
+                  type="button"
+                  onClick={() => onNavigate('login')}
+                  className="font-semibold text-slate-600 hover:underline"
+                >
+                  {t.auth.switchToStudent}
+                </button>
+              </p>
+            </form>
+          )
         )}
       </div>
     </div>

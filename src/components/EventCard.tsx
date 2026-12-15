@@ -82,6 +82,12 @@ export const EventCard: React.FC<EventCardProps> = ({
           <span className="text-[#B4690E] font-semibold">{categoryName}</span>
           <span aria-hidden="true">·</span>
           <span>{event.department}</span>
+          {event.is_sample === 1 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="text-slate-500">{t.sections.demoLabel}</span>
+            </>
+          )}
         </div>
 
         <h3 className="font-display text-lg font-bold text-[#0B1D3A] leading-snug mb-2 text-balance">
@@ -107,7 +113,7 @@ export const EventCard: React.FC<EventCardProps> = ({
           <div className="flex items-center gap-2">
             <Users className="w-3.5 h-3.5 text-slate-400 shrink-0" />
             <span>
-              {event.is_team_event
+              {event.is_team_event === 1
                 ? `${t.explorer.teamEvent} (${event.min_team_size}–${event.max_team_size})`
                 : t.explorer.individualEvent}
             </span>

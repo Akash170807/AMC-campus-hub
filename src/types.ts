@@ -11,7 +11,6 @@ export interface UserSession {
   section?: string;
   preferred_lang?: LanguageCode;
   admin_role?: string;
-  is_active?: boolean;
 }
 
 export interface EventCategory {
@@ -34,11 +33,10 @@ export interface Venue {
   capacity: number;
   map_x: number;
   map_y: number;
-  lat: number;
-  lng: number;
+  lat?: number | null;
+  lng?: number | null;
+  is_placeholder: number;
   notes: string;
-  created_at?: string;
-  updated_at?: string;
 }
 
 export interface CampusEvent {
@@ -72,15 +70,14 @@ export interface CampusEvent {
   available_seats: number;
   is_full: boolean;
   is_deadline_passed: boolean;
-  is_team_event: boolean;
+  is_team_event: number;
   min_team_size: number;
   max_team_size: number;
-  is_featured: boolean;
+  is_featured: number;
+  is_sample: number;
   status: 'upcoming' | 'completed' | 'cancelled';
-  image_url: string;
+  image_url: string | null;
   visual_theme: string;
-  created_at?: string;
-  updated_at?: string;
 }
 
 export interface Announcement {
@@ -92,13 +89,13 @@ export interface Announcement {
   body_kn: string;
   body_hi: string;
   published_at: string;
-  is_pinned: boolean;
+  is_pinned: number;
 }
 
 export interface TeamMember {
   member_name: string;
   member_usn: string;
-  is_leader: boolean;
+  is_leader: number;
 }
 
 export interface StudentRegistration {
@@ -106,11 +103,9 @@ export interface StudentRegistration {
   registration_code: string;
   event_id: number;
   student_id: number;
-  student_name: string;
-  student_usn: string;
-  student_department: string;
-  team_name: string | null;
-  team_members: TeamMember[];
+  team_id: number | null;
+  team_name?: string | null;
+  team_members?: TeamMember[];
   qr_payload: string;
   status: 'confirmed' | 'cancelled';
   registered_at: string;
@@ -121,7 +116,7 @@ export interface StudentRegistration {
   start_time: string;
   end_time: string;
   event_status: string;
-  is_team_event: boolean;
+  is_team_event: number;
   category_name_en: string;
   category_name_kn: string;
   category_name_hi: string;
@@ -140,12 +135,9 @@ export interface WaitingListItem {
   id: number;
   event_id: number;
   student_id: number;
-  student_name?: string;
-  student_usn?: string;
   position: number;
   status: 'waiting' | 'offered' | 'confirmed' | 'expired' | 'cancelled';
   offer_expires_at: string | null;
-  created_at: string;
   title_en: string;
   title_kn: string;
   title_hi: string;
@@ -164,7 +156,7 @@ export interface NotificationItem {
   message_kn: string;
   message_hi: string;
   notif_type: string;
-  is_read: boolean;
+  is_read: number;
   created_at: string;
 }
 
@@ -185,46 +177,12 @@ export interface CertificateItem {
 }
 
 export interface FeedbackItem {
-  id: number;
   event_id: number;
-  event_title: string;
-  student_id: number;
-  student_name: string;
-  usn: string;
   rating: number;
   overall_experience: string;
   comments: string;
   suggestions: string;
   created_at: string;
-}
-
-export interface StudentAccountRecord {
-  id: number;
-  full_name: string;
-  usn: string;
-  department: string;
-  year: number;
-  section: string;
-  email: string;
-  preferred_lang: LanguageCode;
-  is_active: boolean;
-  password_reset_requested: boolean;
-  created_at: string;
-  updated_at?: string;
-}
-
-export interface AttendanceRecord {
-  id: number;
-  registration_id: number;
-  registration_code: string;
-  event_id: number;
-  event_title: string;
-  student_id: number;
-  student_name: string;
-  usn: string;
-  department: string;
-  marked_by_admin_id: number | null;
-  marked_at: string;
 }
 
 export type AppView =
